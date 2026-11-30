@@ -275,3 +275,17 @@ in that workspace run: a fixed `mcp(swk/*)` rule, left in agy's global
 settings, would pre-approve any server named `swk`, such as one an
 untrusted repository defines. It is off by default because it changes
 files outside Switchworks's own directories.
+
+**agy reading only is a deny rule, not a mode (2026-11-30).** agy 1.5.7
+made Auto the default mode and headless agy 1.5 lets edits through in its
+default mode, so no `--mode` keeps a session from writing. Reading-only
+sessions pass `--settings` (never saved) with the default mode and a
+`write_file(*)` deny rule, which agy reports to the model. `toolPermission:
+strict` was rejected: it also denies allow-listed reads and commands.
+`--settings` replaces settings.json's `permissions`, so the user's rules
+are copied in, and a settings.json that cannot be read stops the session
+rather than drop a deny rule. `on-request` maps to Auto (agy's reviewer in
+place of the person Codex would ask), `never` and `on-failure` stay on
+accept-edits. `agy acp` already works through the ACP adapter, with real
+approval requests, but it has no `--settings`, so it cannot yet enforce
+reading only.

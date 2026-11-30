@@ -969,8 +969,9 @@ started outside Switchworks.
 ## agy (Antigravity CLI)
 
 Built from agy's documented headless mode, tested against a fake that
-emits the documented events, and run against agy 1.4.0 in the 2026-10-16
-fleet test. Record a stream with `swk dev run --harness agy --record
+emits the documented events, run against agy 1.4.0 in the 2026-10-16
+fleet test, and its permission modes checked against agy 1.5.20 on
+2026-11-30. Record a stream with `swk dev run --harness agy --record
 agy.jsonl "hello"` and report anything that renders oddly.
 
 `node.json`:
@@ -980,7 +981,8 @@ agy.jsonl "hello"` and report anything that renders oddly.
   "bin": "agy",
   "args": [],
   "per_turn": false,
-  "fleet_tools": false
+  "fleet_tools": false,
+  "slash_commands": false
 }
 ```
 
@@ -999,20 +1001,50 @@ agy.jsonl "hello"` and report anything that renders oddly.
   | Sandbox | Approval policy | agy flags | What runs without an allow rule |
   | --- | --- | --- | --- |
   | `danger-full-access` | any | `--dangerously-skip-permissions` | everything |
-  | `workspace-write` (or none) | `never`, `on-request`, `on-failure` | `--mode accept-edits` | reading and editing files |
-  | `workspace-write` (or none) | `untrusted` (or none) | agy's default, request-review | reading files |
-  | `read-only` | any | agy's default, request-review | reading files |
+  | `workspace-write` (or none) | `on-request` | `--mode auto` | reading and editing files; commands in agy's terminal sandbox, and those agy's reviewer clears outside it |
+  | `workspace-write` (or none) | `never`, `on-failure` | `--mode accept-edits` | reading and editing files |
+  | `workspace-write` (or none) | `untrusted` (or none) | `--settings`: default mode, `write_file(*)` denied | reading files |
+  | `read-only` | any | `--settings`: default mode, `write_file(*)` denied | reading files |
 
   `read-only` and `workspace-write` also add `--sandbox`, but that only
   restricts agy's terminal: its edit tools write wherever the user can,
-  inside the workspace or not. So permissions are skipped only with
-  `danger-full-access` (approval policy `never` alone no longer does it),
-  and a read-only session never gets `accept-edits`. A `--mode` in `args`
-  overrides the mapping (and with it this protection). agy's `--mode auto`
-  does not help headless sessions: commands and MCP calls were still
-  denied. To let a session run commands without skipping permissions,
-  allow them in `~/.gemini/antigravity-cli/settings.json`, the only
-  settings file agy reads (`"permissions": {"allow": ["command(git)", "command(python3)"]}`).
+  inside the workspace or not, in every mode. So permissions are skipped
+  only with `danger-full-access` (approval policy `never` alone no longer
+  does it), and reading only takes a deny rule. Since agy 1.5.7 agy
+  starts in Auto unless its settings say otherwise, and headless agy 1.5
+  lets file edits through in its default mode too (1.4.0 denied them),
+  so the reading-only rows pass `--settings` with `"agentMode": ""` and
+  a `write_file(*)` deny rule: agy refuses each write with an error the
+  model sees, and the turn carries on. `--settings` replaces
+  settings.json's `permissions` rather than adding to them, so the node
+  copies the user's `allow`, `ask` and `deny` rules in; if settings.json
+  cannot be read, the session does not start. agy without `--settings`
+  (before 1.5) is run without it, since its default mode still stopped
+  edits. `init.permission_mode` does not show the agent mode (it read
+  `request-review` while agy ran in Auto), so it cannot be checked
+  there. A `--mode` in `args` overrides the mapping (and with it the
+  reading-only protection), and `--settings` in `args` stops reading-only
+  sessions from starting.
+- **Auto mode** (`on-request`). Auto approves edits, runs commands in
+  agy's terminal sandbox, and has a Gemini Flash reviewer decide on
+  commands that would leave it; headless, anything the reviewer would
+  ask about is soft-denied. It is not confined to the workspace: on
+  2026-11-30 it created a file outside the workspace, edited a tracked
+  file in another git repository and deleted one there with `rm`, all
+  cleared by the reviewer (agy 1.5.16 lets Auto edit inside any
+  version-controlled repository, and its reviewer clears deleting files
+  that version control can restore). The same holds for accept-edits
+  edits, so use deny rules in agy's settings.json for what must not be
+  touched. agy may print "--mode auto is not available for this
+  account; continuing in the default mode" and still run in Auto (its
+  log shows `SetCycleMode called: auto`).
+- **Allow rules.** To let a session run commands without skipping
+  permissions, allow them in `~/.gemini/antigravity-cli/settings.json`
+  (`"permissions": {"allow": ["command(git)", "command(python3)"]}`).
+  Rules are matched deny, then ask, then allow; agy also reads shared
+  rules from `~/.gemini/config/config.json`. With agy 1.5.20 a
+  soft-denied tool ends the turn with an empty reply; agy's notice shows
+  as a warning.
   Do not allow `mcp(swk/*)` there: it would pre-approve the tools of any
   MCP server named `swk`, including one an untrusted repository defines in
   its `.agents/mcp_config.json` (the fleet tools use names of their own,
@@ -1028,6 +1060,12 @@ agy.jsonl "hello"` and report anything that renders oddly.
   transcripts under `~/.gemini/antigravity-cli/brain/` along the way.
   Give it full access only in workspaces and on machines where that is
   acceptable.
+- **Slash commands.** A message that starts with `/` reaches agy's model
+  as text: the node passes `--disable-slash-commands` (when agy lists it
+  in `--help`), since messages come from other agents as well as from
+  people, and a command agy answers itself, such as `/usage`, ends a
+  headless session (exit code 2). `"slash_commands": true` lets agy run
+  them, skills included.
 - **Interrupt** stops the process; the next message starts a new one on
   the same conversation. The turn is reported as interrupted.
 - **Usage and duration.** agy reports both cumulatively per process in

@@ -24,8 +24,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   approvals, errors). The registration, status, policy and queue events a node sends when it
   restarts, resumes or reconnects a session leave it alone, so a resumed session that has said
   nothing new keeps the age of its last response.
+- **agy turns cut short** — a result with agy's `finished_reason` (agy 1.4.11 and later) ends the
+  turn as failed, or interrupted, even when its status reads `SUCCESS`.
+- **A deleted agy conversation** — agy 1.5.20 refuses to resume a conversation it no longer has
+  (for example after `agy conversations clean`); the failed turn now says so instead of only "agy
+  exited without a result event".
+
+### Changed
+
+- **agy `on-request` sessions run in Auto mode** — Below full access, approval policy `on-request`
+  now starts agy with `--mode auto`: edits proceed, commands run in agy's terminal sandbox, and
+  agy's own reviewer clears those that would leave it (it never asks Switchworks). `never` and
+  `on-failure` keep `--mode accept-edits`, and full access keeps `--dangerously-skip-permissions`.
 
 ### Security
+
+- **No slash commands in agy messages** — agy sessions run with `--disable-slash-commands`
+  where agy has it, so a message that starts with `/`, from a person or another agent, reaches the
+  model as text instead of running one of agy's slash commands or skills; a command agy answers
+  itself, such as `/usage`, used to end the session. node.json `agy.slash_commands: true` restores
+  them.
+- **agy read-only sessions stay read-only with agy 1.5** — agy 1.5.7 made Auto its default mode,
+  headless runs included, and headless agy 1.5 no longer stops file edits in its default mode
+  either, so read-only sessions (and those with approval policy `untrusted` or none) could edit,
+  create and delete files, inside the workspace and out. They now run with `--settings` choosing
+  agy's default mode and a `write_file(*)` deny rule, carrying over the rules of agy's
+  settings.json, which `--settings` would otherwise replace; if those cannot be read the session
+  does not start. agy reports the denial to the model, which carries on. agy versions without
+  `--settings` predate both changes and are run as before.
 
 - **Go 1.27.4** — Builds use Go 1.27.4, which fixes GO-2026-6859 in `net/http`.
 

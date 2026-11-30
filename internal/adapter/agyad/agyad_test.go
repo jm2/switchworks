@@ -43,6 +43,16 @@ type invocation struct {
 
 func fakeAgy() {
 	args := os.Args[1:]
+	if len(args) == 1 && args[0] == "--help" {
+		// agy 1.5 lists --settings; SWK_FAKE_AGY_OLD plays an earlier one.
+		// Like Go's flag package, help goes to stderr with exit code 2.
+		fmt.Fprintln(os.Stderr, "Usage of agy:\n  --mode  Set the agent execution mode for this session (accept-edits, auto, plan)")
+		if os.Getenv("SWK_FAKE_AGY_OLD") == "" {
+			fmt.Fprintln(os.Stderr, "  --disable-slash-commands  Disable slash command and skill expansion in print mode")
+			fmt.Fprintln(os.Stderr, "  --settings  Settings for this session only, never saved")
+		}
+		os.Exit(2)
+	}
 	conv := fmt.Sprintf("conv-%d", os.Getpid())
 	stream := false
 	for i, a := range args {
@@ -58,6 +68,11 @@ func fakeAgy() {
 		f, _ := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 		fmt.Fprintf(f, "%s\n", b)
 		f.Close()
+	}
+	if conv == "gone" {
+		// agy 1.5.20 and later refuse an unknown conversation.
+		fmt.Fprintln(os.Stderr, `Error: conversation "gone" not found`)
+		os.Exit(1)
 	}
 	emit := func(name string, payload map[string]any) {
 		b, _ := json.Marshal(map[string]any{"event": name, name: payload})
@@ -138,6 +153,11 @@ func fakeAgy() {
 			return true
 		case strings.Contains(prompt, "NOSTREAM"):
 			result("SUCCESS", "only in the result", "")
+			return true
+		case strings.Contains(prompt, "EARLY"):
+			text("partial")
+			emit("result", map[string]any{"conversation_id": conv, "status": "SUCCESS", "response": "partial",
+				"finished_reason": "print_timeout"})
 			return true
 		}
 		reply := fmt.Sprintf("echo: %s (conv=%s)", prompt, conv)
@@ -240,6 +260,10 @@ func items(evs []adapter.Event, kind, itemType string) []model.Item {
 
 func newAdapter(t *testing.T, o Options) (*Adapter, string) {
 	t.Helper()
+	if o.SettingsPath == "" {
+		// Never the real ~/.gemini: read-only sessions read it.
+		o.SettingsPath = filepath.Join(t.TempDir(), "settings.json")
+	}
 	log := filepath.Join(t.TempDir(), "agy.log")
 	a := New(Config{Bin: os.Args[0], Env: map[string]string{"SWK_FAKE_AGY": "1", "SWK_FAKE_AGY_LOG": log},
 		Options: o, Logf: t.Logf})
@@ -394,9 +418,9 @@ func TestToolSteps(t *testing.T) {
 
 // A model name is one argv item, so it cannot pass for a flag.
 func TestModelArg(t *testing.T) {
-	h := &handle{a: New(Config{}), spec: adapter.StartSpec{Model: "--dangerously-skip-permissions"}}
-	args := h.args()
-	if !hasArgs(args, "--model=--dangerously-skip-permissions") || hasArgs(args, "--dangerously-skip-permissions") {
+	h := &handle{a: New(Config{Options: Options{SlashCommands: true}}), spec: adapter.StartSpec{Model: "--dangerously-skip-permissions", ApprovalPolicy: "never"}}
+	args, err := h.args()
+	if err != nil || !hasArgs(args, "--model=--dangerously-skip-permissions") || hasArgs(args, "--dangerously-skip-permissions") {
 		t.Fatalf("args %v", args)
 	}
 }
@@ -806,21 +830,25 @@ func TestApprovalPolicyModes(t *testing.T) {
 		extra           []string
 		want, notWant   []string
 	}{
-		{policy: "", notWant: []string{"--mode", "--dangerously-skip-permissions"}},
-		{policy: "untrusted", notWant: []string{"--mode", "--dangerously-skip-permissions"}},
-		{policy: "on-request", want: []string{"--mode accept-edits"}, notWant: []string{"--dangerously-skip-permissions"}},
+		// Reading only: agy's default mode and a deny rule for writes.
+		{policy: "", want: []string{"--settings"}, notWant: []string{"--mode", "--dangerously-skip-permissions"}},
+		{policy: "untrusted", want: []string{"--settings"}, notWant: []string{"--mode", "--dangerously-skip-permissions"}},
+		{policy: "untrusted", sandbox: "workspace-write", want: []string{"--sandbox", "--settings"}, notWant: []string{"--mode"}},
+		{policy: "on-request", want: []string{"--mode auto"}, notWant: []string{"--settings", "--dangerously-skip-permissions"}},
+		{policy: "on-request", sandbox: "workspace-write", want: []string{"--sandbox", "--mode auto"}},
 		{policy: "on-failure", sandbox: "workspace-write", want: []string{"--sandbox", "--mode accept-edits"}},
 		// Below full access permissions are never skipped: agy's --sandbox
 		// does not confine its edit tools, its prompts do.
 		{policy: "never", sandbox: "workspace-write", want: []string{"--sandbox", "--mode accept-edits"}, notWant: []string{"--dangerously-skip-permissions"}},
 		{policy: "never", want: []string{"--mode accept-edits"}, notWant: []string{"--dangerously-skip-permissions"}},
-		{policy: "never", sandbox: "danger-full-access", want: []string{"--dangerously-skip-permissions"}, notWant: []string{"--mode", "--sandbox"}},
-		{policy: "untrusted", sandbox: "danger-full-access", want: []string{"--dangerously-skip-permissions"}, notWant: []string{"--mode", "--sandbox"}},
-		// Read-only keeps request-review, which stops edits.
-		{policy: "never", sandbox: "read-only", want: []string{"--sandbox"}, notWant: []string{"--mode", "--dangerously-skip-permissions"}},
-		{policy: "on-request", sandbox: "read-only", want: []string{"--sandbox"}, notWant: []string{"--mode", "--dangerously-skip-permissions"}},
+		{policy: "never", sandbox: "danger-full-access", want: []string{"--dangerously-skip-permissions"}, notWant: []string{"--mode", "--sandbox", "--settings"}},
+		{policy: "untrusted", sandbox: "danger-full-access", want: []string{"--dangerously-skip-permissions"}, notWant: []string{"--mode", "--sandbox", "--settings"}},
+		// Read-only reads only, whatever the approval policy.
+		{policy: "never", sandbox: "read-only", want: []string{"--sandbox", "--settings"}, notWant: []string{"--mode", "--dangerously-skip-permissions"}},
+		{policy: "on-request", sandbox: "read-only", want: []string{"--sandbox", "--settings"}, notWant: []string{"--mode", "--dangerously-skip-permissions"}},
 		{policy: "on-request", extra: []string{"--mode=plan"}, want: []string{"--mode=plan"}, notWant: []string{"--mode"}},
-		{policy: "on-request", extra: []string{"--mode", "auto"}, want: []string{"--mode auto"}, notWant: []string{"accept-edits"}},
+		{policy: "on-request", extra: []string{"--mode", "accept-edits"}, want: []string{"--mode accept-edits"}, notWant: []string{"--mode auto"}},
+		{policy: "", extra: []string{"--mode", "auto"}, want: []string{"--mode auto"}, notWant: []string{"--settings"}},
 	} {
 		a, log := newAdapter(t, Options{})
 		a.cfg.ExtraArgs = tc.extra
@@ -852,6 +880,153 @@ func TestApprovalPolicyModes(t *testing.T) {
 			t.Errorf("%+v: --mode twice in %v", tc, argv)
 		}
 	}
+}
+
+// argAfter returns the value given to flag in argv.
+func argAfter(argv []string, flag string) string {
+	for i, a := range argv {
+		if a == flag && i+1 < len(argv) {
+			return argv[i+1]
+		}
+	}
+	return ""
+}
+
+// A read-only session gets agy's default mode and a deny rule for every
+// write. --settings replaces settings.json's permissions, so the user's own
+// rules come along; an agy without --settings predates the need.
+func TestReadOnlySettings(t *testing.T) {
+	ctx := context.Background()
+	settings := filepath.Join(t.TempDir(), "settings.json")
+	orig := `{"model":"m","permissions":{"allow":["command(git)"],"ask":["command(git push)"],"deny":["read_file(/secret)"],"later":true}}`
+	if err := os.WriteFile(settings, []byte(orig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, log := newAdapter(t, Options{SettingsPath: settings})
+	col := &collector{}
+	h, err := a.Start(ctx, adapter.StartSpec{Cwd: t.TempDir(), Sandbox: "read-only", ApprovalPolicy: "on-request"}, col.sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	col.turn(t, h, "hi", "completed")
+	var got struct {
+		AgentMode   *string        `json:"agentMode"`
+		Permissions map[string]any `json:"permissions"`
+		Model       any            `json:"model"`
+	}
+	if err := json.Unmarshal([]byte(argAfter(invocations(t, log)[0].Argv, "--settings")), &got); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := json.Marshal(got.Permissions)
+	if got.AgentMode == nil || *got.AgentMode != "" || got.Model != nil ||
+		string(p) != `{"allow":["command(git)"],"ask":["command(git push)"],"deny":["read_file(/secret)","write_file(*)"],"later":true}` {
+		t.Fatalf("settings: mode %v model %v permissions %s", got.AgentMode, got.Model, p)
+	}
+	if b, _ := os.ReadFile(settings); string(b) != orig {
+		t.Fatalf("settings.json changed: %s", b)
+	}
+
+	// No settings.json: just the deny rule.
+	a, log = newAdapter(t, Options{})
+	h, _ = a.Start(ctx, adapter.StartSpec{Cwd: t.TempDir()}, col.sink)
+	col.turn(t, h, "hi", "completed")
+	if s := argAfter(invocations(t, log)[0].Argv, "--settings"); s != `{"agentMode":"","permissions":{"deny":["write_file(*)"]}}` {
+		t.Fatalf("settings %s", s)
+	}
+
+	// An older agy has no --settings, and needs none.
+	a, log = newAdapter(t, Options{})
+	a.cfg.Env["SWK_FAKE_AGY_OLD"] = "1"
+	h, _ = a.Start(ctx, adapter.StartSpec{Cwd: t.TempDir(), Sandbox: "read-only"}, col.sink)
+	col.turn(t, h, "hi", "completed")
+	if argv := invocations(t, log)[0].Argv; hasArgs(argv, "--settings") || hasArgs(argv, "--mode") {
+		t.Fatalf("argv %v", argv)
+	}
+
+	// Rules that cannot be read, or a --settings of the node's own, stop
+	// the session rather than drop the protection.
+	bad := filepath.Join(t.TempDir(), "settings.json")
+	_ = os.WriteFile(bad, []byte(`{"permissions":{"deny":"write_file(*)"}}`), 0o600)
+	for _, c := range []struct {
+		o     Options
+		extra []string
+		want  string
+	}{
+		{o: Options{SettingsPath: bad}, want: "permissions.deny is not a list"},
+		{extra: []string{"--settings", "{}"}, want: "needs its own"},
+	} {
+		a, log = newAdapter(t, c.o)
+		a.cfg.ExtraArgs = c.extra
+		h, _ = a.Start(ctx, adapter.StartSpec{Cwd: t.TempDir()}, col.sink)
+		if err := h.Deliver(ctx, adapter.Input{Text: "hi"}, adapter.DeliverQueue); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Fatalf("%+v: %v", c, err)
+		}
+		if inv := invocations(t, log); len(inv) != 0 {
+			t.Fatalf("%+v: agy ran: %+v", c, inv)
+		}
+	}
+}
+
+// Messages starting with "/" reach the model as text unless node.json says
+// otherwise (or agy predates the flag).
+func TestSlashCommands(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		o     Options
+		old   bool
+		extra []string
+		want  int
+	}{
+		{name: "default", want: 1},
+		{name: "allowed", o: Options{SlashCommands: true}},
+		{name: "old agy", old: true},
+		{name: "in args", extra: []string{"--disable-slash-commands"}, want: 1},
+	} {
+		a, log := newAdapter(t, c.o)
+		a.cfg.ExtraArgs = c.extra
+		if c.old {
+			a.cfg.Env["SWK_FAKE_AGY_OLD"] = "1"
+		}
+		col := &collector{}
+		h, err := a.Start(context.Background(), adapter.StartSpec{Cwd: t.TempDir(), ApprovalPolicy: "never"}, col.sink)
+		if err != nil {
+			t.Fatal(err)
+		}
+		col.turn(t, h, "hi", "completed")
+		argv := invocations(t, log)[0].Argv
+		if n := strings.Count(strings.Join(argv, " "), "--disable-slash-commands"); n != c.want {
+			t.Errorf("%s: --disable-slash-commands %d times in %v", c.name, n, argv)
+		}
+	}
+}
+
+// finished_reason marks a turn cut short, even with status SUCCESS.
+func TestFinishedReason(t *testing.T) {
+	a, _ := newAdapter(t, Options{})
+	col := &collector{}
+	h, err := a.Start(context.Background(), adapter.StartSpec{Cwd: t.TempDir()}, col.sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := col.turn(t, h, "EARLY", "failed")
+	if e := col.all()[i].Payload.(model.TurnCompleted).Error; !strings.Contains(e, "print_timeout") {
+		t.Fatalf("error %q", e)
+	}
+}
+
+// A conversation agy no longer has fails the turn with a hint.
+func TestConversationGone(t *testing.T) {
+	a, _ := newAdapter(t, Options{})
+	col := &collector{}
+	h, err := a.Resume(context.Background(), model.NativeRef{Harness: Harness, ID: "gone"}, adapter.StartSpec{Cwd: t.TempDir()}, col.sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	col.turn(t, h, "hi", "failed")
+	col.waitFor(t, 0, "conversation hint", func(e adapter.Event) bool {
+		w, ok := e.Payload.(model.ErrorEvent)
+		return ok && e.Kind == model.KindWarning && strings.Contains(w.Message, "agy conversations clean")
+	})
 }
 
 // In stream-input mode agy's duration_seconds covers the whole process, so
