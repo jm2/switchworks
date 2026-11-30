@@ -15,6 +15,7 @@ import (
 	"io"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -1227,14 +1228,44 @@ func (h *handle) Interrupt(ctx context.Context) error {
 	if active == "" {
 		return adapter.ErrNotActive
 	}
-	if err := c.TurnInterrupt(ctx, h.threadID, active); err != nil {
+	if err := h.interruptTurn(ctx, c, active); err != nil {
 		h.mu.Lock()
 		delete(h.stopping, active)
 		h.mu.Unlock()
+		if noActiveTurn(err) {
+			// The turn ended before the interrupt reached it.
+			return adapter.ErrNotActive
+		}
 		return err
 	}
 	go h.stopTurnCommands(c, active)
 	return nil
+}
+
+// interruptWait bounds the wait for app-server's answer to turn/interrupt,
+// which 0.171 and later send only once the turn has ended; a variable so
+// tests can shorten it.
+var interruptWait = 15 * time.Second
+
+// interruptTurn asks app-server to interrupt the turn. Past interruptWait
+// the interrupt is still on its way, so that counts as sent: the turn ends
+// as interrupted when app-server is done with it.
+func (h *handle) interruptTurn(ctx context.Context, c *codex.Client, turnID string) error {
+	ictx, cancel := context.WithTimeout(ctx, interruptWait)
+	defer cancel()
+	err := c.TurnInterrupt(ictx, h.threadID, turnID)
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		h.a.cfg.Logf("codex: turn %s is still winding down after %s; not waiting for it", turnID, interruptWait)
+		return nil
+	}
+	return err
+}
+
+// noActiveTurn reports app-server's answer (0.169 and later) to an
+// interrupt for a turn that has already ended.
+func noActiveTurn(err error) bool {
+	var je *jsonrpc.Error
+	return errors.As(err, &je) && strings.Contains(je.Message, "no active turn")
 }
 
 // stopTurnCommands terminates the background terminals started by the
@@ -1288,7 +1319,8 @@ func (h *handle) Stop(ctx context.Context) error {
 	}
 	if c != nil {
 		if active != "" {
-			_ = c.TurnInterrupt(ctx, h.threadID, active)
+			// Bounded, so the cleanup below keeps time of its own.
+			_ = h.interruptTurn(ctx, c, active)
 		}
 		// Nothing the session started should outlive it. An interrupted
 		// command becomes a background terminal as its turn ends, which

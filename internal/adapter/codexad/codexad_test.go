@@ -182,6 +182,72 @@ func TestBusySteerAndInterrupt(t *testing.T) {
 	})
 }
 
+// app-server 0.171 and later answer turn/interrupt only once the turn has
+// ended. A turn slow to wind down holds neither Interrupt nor Stop past
+// interruptWait, and still ends as interrupted; an interrupt app-server
+// finds no turn for is ErrNotActive.
+func TestInterruptWaitIsBounded(t *testing.T) {
+	defer func(d time.Duration) { interruptWait = d }(interruptWait)
+	interruptWait = 200 * time.Millisecond
+	a := newFake(t, t.TempDir())
+	ctx := context.Background()
+	interrupted := func(e adapter.Event) bool {
+		p, ok := e.Payload.(model.TurnCompleted)
+		return ok && p.Status == "interrupted"
+	}
+
+	col := &collector{}
+	h, err := a.Start(ctx, adapter.StartSpec{Cwd: "/work"}, col.sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Deliver(ctx, adapter.Input{Text: "LINGER"}, adapter.DeliverQueue); err != nil {
+		t.Fatal(err)
+	}
+	col.waitFor(t, 0, "turn.started", kind(model.KindTurnStarted))
+	start := time.Now()
+	if err := h.Interrupt(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("Interrupt waited %s for the turn to end", d)
+	}
+	col.waitFor(t, 0, "interrupted", interrupted)
+
+	// A turn id the handle still holds, but app-server has no turn for.
+	hh := h.(*handle)
+	hh.mu.Lock()
+	hh.activeTurn = "turn-gone"
+	hh.mu.Unlock()
+	if err := h.Interrupt(ctx); !errors.Is(err, adapter.ErrNotActive) {
+		t.Fatalf("interrupt of an ended turn: want ErrNotActive, got %v", err)
+	}
+	hh.mu.Lock()
+	left := hh.stopping["turn-gone"]
+	hh.activeTurn = ""
+	hh.mu.Unlock()
+	if left {
+		t.Fatal("the ended turn is still marked as stopping")
+	}
+
+	col2 := &collector{}
+	h2, err := a.Start(ctx, adapter.StartSpec{Cwd: "/work"}, col2.sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h2.Deliver(ctx, adapter.Input{Text: "LINGER"}, adapter.DeliverQueue); err != nil {
+		t.Fatal(err)
+	}
+	col2.waitFor(t, 0, "turn.started", kind(model.KindTurnStarted))
+	start = time.Now()
+	if err := h2.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("Stop waited %s for the turn to end", d)
+	}
+}
+
 func TestApprovalRoundTrip(t *testing.T) {
 	a := newFake(t, t.TempDir())
 	ctx := context.Background()
