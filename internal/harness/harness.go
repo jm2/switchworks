@@ -76,7 +76,11 @@ func acpConfigs(o Options) map[string]acpad.Config {
 		if len(a.Args) > 0 {
 			g.Args = a.Args
 		}
-		g.Env, g.Modes = a.Env, a.Modes
+		// node.json's env adds to goose's defaults and can override them.
+		for k, v := range a.Env {
+			g.Env[k] = v
+		}
+		g.Modes = a.Modes
 	}
 	if g.Bin != "" {
 		out[acpad.Goose] = g

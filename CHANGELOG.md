@@ -29,6 +29,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A deleted agy conversation** — agy 1.5.20 refuses to resume a conversation it no longer has
   (for example after `agy conversations clean`); the failed turn now says so instead of only "agy
   exited without a result event".
+- **Interrupting Codex 0.171 and later** — app-server now answers `turn/interrupt` only once the
+  turn has ended. Switchworks waited for that answer as long as the command allowed (110 seconds),
+  so a turn slow to wind down made Interrupt report a failure that had not happened, skip stopping
+  the turn's commands, and leave Stop's cleanup with no time of its own. The wait is now 15 seconds,
+  after which the interrupt counts as sent. Codex 0.169's "no active turn to interrupt", for a turn
+  that ended first, is no longer shown as an error.
+- **goose turn errors** — goose 1.57 and later end a failed turn with `{"reason":"turn_failed"}`
+  as the error's data; it is no longer appended to the turn's error text.
 
 ### Changed
 
@@ -52,6 +60,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   settings.json, which `--settings` would otherwise replace; if those cannot be read the session
   does not start. agy reports the denial to the model, which carries on. agy versions without
   `--settings` predate both changes and are run as before.
+- **No slash commands in goose prompts** — goose runs with `GOOSE_SLASH_COMMANDS_ENABLED=false`, so
+  a prompt that starts with `/`, from a person or another agent, reaches the model as text instead of
+  running one of goose's slash commands, recipes or skills (goose 1.61.1 offers two dozen, `/clear`
+  among them). Set it to `"true"` in node.json's goose `env` to have them back; that `env` now adds to
+  the node's defaults instead of replacing them.
+- **Harness versions** — docs/harnesses.md lists the versions to run: Codex 0.171 or later (sandbox
+  fixes on macOS, Linux and for child threads) and goose 1.61.1 or later (three high-severity
+  advisories). It also corrects the ACP section: goose saves each session's MCP servers, the fleet
+  token in their environment included, in its session database; the token works only while the
+  session runs on that node.
 
 - **Go 1.27.4** — Builds use Go 1.27.4, which fixes GO-2026-6859 in `net/http`.
 

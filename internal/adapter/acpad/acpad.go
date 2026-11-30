@@ -62,7 +62,34 @@ type Config struct {
 
 // GooseConfig is the built-in configuration for `goose acp`.
 func GooseConfig() Config {
-	return Config{Harness: Goose, Bin: "goose", Args: []string{"acp"}}
+	return Config{Harness: Goose, Bin: "goose", Args: []string{"acp"}, Env: GooseEnv()}
+}
+
+// GooseEnv is the environment goose gets unless node.json says otherwise.
+// Prompts come from the fleet as well as from people, so one that starts
+// with "/" reaches the model as text instead of running one of goose's
+// slash commands, recipes or skills (goose 1.60 and later read this).
+func GooseEnv() map[string]string {
+	return map[string]string{"GOOSE_SLASH_COMMANDS_ENABLED": "false"}
+}
+
+// errData renders a JSON-RPC error's data for a failed turn: a string as
+// it is, nothing for goose's {"reason":"turn_failed"} (goose 1.57 and later
+// send it after streaming the error text, which is the message), anything
+// else as JSON.
+func errData(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var r map[string]any
+	if json.Unmarshal(raw, &r) == nil && len(r) == 1 && r["reason"] == "turn_failed" {
+		return ""
+	}
+	return string(raw)
 }
 
 // defaultModes lists candidate mode ids per approval policy, in order of
@@ -667,8 +694,8 @@ func (h *handle) runTurn(c *acp.Client, turn *acp.Turn, turnID string, start tim
 		var rpcErr *jsonrpc.Error
 		if errors.As(err, &rpcErr) {
 			tc.Error = rpcErr.Message
-			if len(rpcErr.Data) > 0 && string(rpcErr.Data) != "null" {
-				tc.Error += ": " + strings.Trim(string(rpcErr.Data), `"`)
+			if d := errData(rpcErr.Data); d != "" {
+				tc.Error += ": " + d
 			}
 		}
 	default:

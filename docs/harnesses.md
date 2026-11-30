@@ -7,13 +7,22 @@ shows what each host offers. Spawn with `--harness <name>`.
 | Harness | Protocol | Approvals relayed | Steer | Fleet tools | Images | Resume after node restart | Status |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `codex` | `codex app-server` (JSON-RPC, stdio) | yes | yes | per thread (MCP) | yes (`localImage`) | `thread/resume` | done |
-| `goose` | ACP over stdio (`goose acp`) | yes | no (queued) | per session (ACP `mcpServers`) | yes (ACP image blocks) | `session/load` | done; tested against goose 1.54.0 and 1.55.0 |
+| `goose` | ACP over stdio (`goose acp`) | yes | no (queued) | per session (ACP `mcpServers`) | yes (ACP image blocks) | `session/load` | done; tested against goose 1.54.0, 1.55.0 and 1.61.1 |
 | other ACP agents | ACP over stdio | yes | no (queued) | per session | if advertised | `session/load` or `session/resume` | experimental; tested with a fake ACP agent |
 | `agy` | headless `stream-json` | no (agy never asks) | no (queued) | opt-in, via workspace config | no | `--conversation` | experimental; run against agy 1.4.0 |
 
 Steering is a Codex feature. For the others, a message sent to a running
 turn (the default mode, `auto`, or `--steer`) is queued for the next turn,
 together with any other waiting messages.
+
+**Versions to run.** The harnesses' own security fixes matter as much as
+Switchworks's. As of 2026-11-30, run at least Codex 0.171 (its 0.164 to
+0.171 releases fix sandbox escapes on macOS (a `.GIT/config` spelling
+passing the `.git` write checks), Linux (x32 syscalls and `request_key`
+around the network filter) and in child threads that lost their
+restrictions), goose 1.61.1 (three high-severity advisories of
+2026-11-26); agy updates itself. Avoid Codex 0.166 and 0.167, which can
+refuse to resume a thread whose model provider is not the default one.
 
 ## Turns cut off by a restart
 
@@ -893,7 +902,8 @@ configuration. Add other ACP agents by name:
 ```
 
 An entry may set `bin`, `args`, `env`, `modes` and `disabled`. `codex` and
-`agy` are reserved names.
+`agy` are reserved names. goose's `env` adds to the environment the node
+gives it, `GOOSE_SLASH_COMMANDS_ENABLED=false` (see Slash commands below).
 
 How a session maps onto ACP:
 
@@ -951,7 +961,20 @@ How a session maps onto ACP:
   restarts: the coordinator adds each report's growth to the session.
 - **Fleet tools.** Attached per session through `session/new`'s
   `mcpServers`, with the session's credentials in the server's
-  environment. Nothing is written to disk.
+  environment. Switchworks writes no file for them, but goose saves each
+  session's MCP servers, environment included, in its own session
+  database (`~/.local/share/goose/sessions/sessions.db`), so the session's
+  fleet token is on disk there. The token works only while the session
+  runs on that node: it is derived from a secret the node makes anew each
+  time it starts, and the node refuses it for a stopped session. Codex
+  sessions cannot read goose's directory (it is on the deny list), but a
+  session with full access, or agy, can.
+- **Slash commands.** goose runs with `GOOSE_SLASH_COMMANDS_ENABLED=false`,
+  so a prompt that starts with `/`, from a person or another agent,
+  reaches the model as text instead of running one of goose's slash
+  commands, recipes or skills (with it, goose 1.61.1 offers `/clear`,
+  `/compact`, `/goal` and two dozen more). Set it to `"true"` in the goose
+  entry's `env` to have them back.
 
 - **Images.** Sent as ACP `image` content blocks (`{"type": "image",
   "data": <base64>, "mimeType": ...}`) after the prompt's text, only when
