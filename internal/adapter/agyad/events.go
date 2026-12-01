@@ -60,6 +60,7 @@ type result struct {
 	Status          string   `json:"status"`
 	Response        string   `json:"response"`
 	Error           string   `json:"error"`
+	FinishedReason  string   `json:"finished_reason"` // why a turn ended early (agy 1.4.11); absent otherwise
 	DurationSeconds *float64 `json:"duration_seconds"`
 	NumTurns        int      `json:"num_turns"`
 	Usage           *struct {
@@ -295,12 +296,18 @@ func (t *turnState) finish(r result, interrupted bool) {
 	} else {
 		tc.DurationMs = time.Since(t.start).Milliseconds()
 	}
-	if interrupted {
+	switch {
+	case interrupted || r.FinishedReason == "interrupted":
 		tc.Status = "interrupted"
-	} else if tc.Status == "failed" {
-		tc.Error = r.Error
+	case tc.Status == "failed" || r.FinishedReason != "":
+		// Any finished_reason means the turn was cut short, whatever the
+		// status says.
+		tc.Status, tc.Error = "failed", r.Error
 		if tc.Error == "" {
 			tc.Error = "agy status " + r.Status
+			if r.FinishedReason != "" {
+				tc.Error += " (" + r.FinishedReason + ")"
+			}
 		}
 	}
 	h.emit(model.KindTurnCompleted, tc)

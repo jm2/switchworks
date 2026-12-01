@@ -4,7 +4,8 @@
 //
 // EXPERIMENTAL: built from agy's documented headless mode
 // (https://antigravity.google/docs/cli/headless) and tested against a fake
-// that emits exactly the documented events; run against agy 1.4.0.
+// that emits exactly the documented events; run against agy 1.4.0 and
+// 1.5.20.
 //
 // By default each session runs one long-lived
 //
@@ -26,11 +27,17 @@
 // Only sandbox danger-full-access runs agy with
 // --dangerously-skip-permissions: agy's --sandbox confines its terminal, not
 // its edit tools, so skipping permissions in a sandbox would let it write
-// anywhere. Below full access, approval policy maps to agy's permission
-// modes: "never", "on-request" and "on-failure" to --mode accept-edits (file
-// edits proceed, commands and MCP calls do not), "untrusted" or none to
-// agy's default request-review; a read-only session always keeps
-// request-review, so it cannot edit. A --mode in node.json agy.args wins.
+// anywhere. Below full access, approval policy maps to agy's agent modes:
+// "on-request" to --mode auto (edits proceed, commands run in agy's
+// terminal sandbox, and agy's own reviewer clears the ones that would leave
+// it), "never" and "on-failure" to --mode accept-edits (edits proceed,
+// commands and MCP calls do not), and "untrusted", none or a read-only
+// sandbox to reading only. Since 1.5.7 agy starts in Auto unless told
+// otherwise, and headless agy 1.5 no longer stops edits in its default
+// mode, so reading only takes --settings with agy's default mode and a
+// deny rule for every file write (see readOnlySettings); an agy without
+// --settings predates both changes and needs neither. A --mode in node.json
+// agy.args wins.
 //
 // Differences from Codex: no approval relay (headless agy never asks; tools
 // that would need confirmation are soft-denied unless allowed in agy's
@@ -61,6 +68,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -88,6 +97,11 @@ type Options struct {
 	// SettingsPath overrides ~/.gemini/antigravity-cli/settings.json, where
 	// the fleet tools' allow rule is added.
 	SettingsPath string `json:"settings_path,omitempty"`
+	// SlashCommands lets agy treat a message that starts with "/" as one of
+	// its slash commands or skills. Off by default: messages come from the
+	// fleet as well as from people, and a command agy answers itself (such
+	// as /usage) ends a headless session.
+	SlashCommands bool `json:"slash_commands,omitempty"`
 }
 
 // Config configures the adapter.
@@ -113,6 +127,20 @@ type Adapter struct {
 	fleetMu sync.Mutex
 	owners  map[string]*fleetOwner
 	swept   bool // stale allow rules were taken out of agy's settings
+
+	// probeMu guards probed: the flags the agy binary, as it was when last
+	// asked (agy updates itself in place), lists in its --help.
+	probeMu sync.Mutex
+	probed  *probe
+}
+
+// probe is what agy's --help said, for one binary.
+type probe struct {
+	path     string
+	size     int64
+	modTime  time.Time
+	settings bool // --settings (agy 1.5)
+	noSlash  bool // --disable-slash-commands
 }
 
 // fleetOwner is a workspace entry this adapter added, and the number of
@@ -291,7 +319,7 @@ func (h *handle) emitRegistered(resumed bool) {
 	})
 }
 
-func (h *handle) args() []string {
+func (h *handle) args() ([]string, error) {
 	args := []string{"--output-format", "stream-json"}
 	if !h.a.cfg.Options.PerTurn {
 		args = append(args, "--input-format", "stream-json")
@@ -312,15 +340,109 @@ func (h *handle) args() []string {
 	switch {
 	case skipsPermissions(h.spec):
 		args = append(args, "--dangerously-skip-permissions")
-	case hasModeArg(h.a.cfg.ExtraArgs):
+	case hasArg(h.a.cfg.ExtraArgs, "--mode"):
 		// node.json agy.args chose the mode.
-	case h.spec.Sandbox == "read-only":
-		// agy's default mode: --sandbox does not stop its edit tools, but
-		// request-review does.
-	case h.spec.ApprovalPolicy == "on-request" || h.spec.ApprovalPolicy == "on-failure" || h.spec.ApprovalPolicy == "never":
+	case readsOnly(h.spec):
+		// --sandbox does not stop agy's edit tools; this does.
+		s, err := h.readOnlySettings()
+		if err != nil {
+			return nil, err
+		}
+		if s != "" {
+			args = append(args, "--settings", s)
+		}
+	case h.spec.ApprovalPolicy == "on-request":
+		args = append(args, "--mode", "auto")
+	default: // "never", "on-failure"
 		args = append(args, "--mode", "accept-edits")
 	}
-	return append(args, h.a.cfg.ExtraArgs...)
+	if !h.a.cfg.Options.SlashCommands && !hasArg(h.a.cfg.ExtraArgs, "--disable-slash-commands") {
+		// An agy too old to say has none to disable worth failing over.
+		if f, err := h.a.flags(h.env()); err == nil && f.noSlash {
+			args = append(args, "--disable-slash-commands")
+		}
+	}
+	return append(args, h.a.cfg.ExtraArgs...), nil
+}
+
+// readsOnly reports whether the session may only read: a read-only sandbox,
+// or an approval policy that lets nothing run unasked (any policy this
+// adapter does not know counts as one).
+func readsOnly(spec adapter.StartSpec) bool {
+	switch spec.ApprovalPolicy {
+	case "on-request", "on-failure", "never":
+		return spec.Sandbox == "read-only"
+	}
+	return true
+}
+
+// readOnlySettings returns the --settings value that keeps a session from
+// writing files, or "" for an agy without --settings. Two agy 1.5 changes
+// need it: agy starts in Auto mode unless settings say otherwise (1.5.7),
+// and headless agy no longer stops edits in its default mode either, so it
+// gets the default mode ("agentMode": "") and a deny rule for every file
+// write, which agy reports to the model as an error. --settings replaces
+// settings.json's permissions rather than adding to them, so the user's own
+// rules are carried over (the fleet tools' rule among them); if they cannot
+// be read, the session does not start, since dropping them could undo a
+// deny rule.
+func (h *handle) readOnlySettings() (string, error) {
+	f, err := h.a.flags(h.env())
+	if err != nil {
+		return "", fmt.Errorf("agy: cannot tell whether agy takes --settings, which keeps this session read-only: %w", err)
+	}
+	if !f.settings {
+		return "", nil
+	}
+	if hasArg(h.a.cfg.ExtraArgs, "--settings") {
+		return "", errors.New("agy: node.json agy.args has --settings, but a read-only agy session needs its own (or set --mode there)")
+	}
+	path := settingsPath(h.a.cfg)
+	_, perms, _, err := readSettings(path)
+	if err != nil {
+		return "", fmt.Errorf("agy: %s: %w", path, err)
+	}
+	deny, isList := perms["deny"].([]any)
+	if !isList && perms["deny"] != nil {
+		return "", fmt.Errorf("agy: %s: permissions.deny is not a list", path)
+	}
+	perms["deny"] = append(deny, "write_file(*)")
+	b, err := json.Marshal(map[string]any{"agentMode": "", "permissions": perms})
+	return string(b), err
+}
+
+// flags reports which of the flags this adapter cares about agy has, going
+// by its --help. The answer is kept until the binary changes.
+func (a *Adapter) flags(env map[string]string) (probe, error) {
+	path, err := proc.LookPath(a.cfg.Bin)
+	if err != nil {
+		return probe{}, err
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return probe{}, err
+	}
+	a.probeMu.Lock()
+	defer a.probeMu.Unlock()
+	if p := a.probed; p != nil && p.path == path && p.size == fi.Size() && p.modTime.Equal(fi.ModTime()) {
+		return *p, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "--help")
+	cmd.Env = proc.Environ(env)
+	// --help may exit non-zero; what it prints is the answer.
+	out, err := cmd.CombinedOutput()
+	if len(out) == 0 {
+		if err == nil {
+			err = errors.New("agy --help printed nothing")
+		}
+		return probe{}, err
+	}
+	a.probed = &probe{path: path, size: fi.Size(), modTime: fi.ModTime(),
+		settings: bytes.Contains(out, []byte("--settings")),
+		noSlash:  bytes.Contains(out, []byte("--disable-slash-commands"))}
+	return *a.probed, nil
 }
 
 // skipsPermissions reports whether the session runs agy with
@@ -331,9 +453,10 @@ func skipsPermissions(spec adapter.StartSpec) bool {
 	return spec.Sandbox == "danger-full-access"
 }
 
-func hasModeArg(args []string) bool {
+// hasArg reports whether args has the flag, alone or as flag=value.
+func hasArg(args []string, flag string) bool {
 	for _, a := range args {
-		if a == "--mode" || strings.HasPrefix(a, "--mode=") {
+		if a == flag || strings.HasPrefix(a, flag+"=") {
 			return true
 		}
 	}
@@ -365,7 +488,10 @@ func (h *handle) startProc(t *turnState) (*proc.Process, error) {
 	if err := proc.CheckPinned(h.spec.CwdRoot, h.spec.Cwd); err != nil {
 		return nil, err
 	}
-	args := h.args()
+	args, err := h.args()
+	if err != nil {
+		return nil, err
+	}
 	stderr := h.a.cfg.Stderr
 	if stderr == nil {
 		stderr = io.Discard
@@ -655,6 +781,10 @@ func (h *handle) stderrLine(line string) {
 	switch {
 	case strings.Contains(low, "authentication required") || strings.Contains(low, "not signed in"):
 		msg = "agy: " + line + " (sign in once by running agy interactively on this host)"
+	case strings.Contains(low, "conversation") && strings.Contains(low, "not found"):
+		// agy 1.5.20 refuses an unknown --conversation instead of starting
+		// a new one.
+		msg = "agy: " + line + " (agy no longer has this conversation, for example after `agy conversations clean`; start a new session)"
 	case deniedRe.MatchString(line):
 		msg = "agy: " + line + " (headless agy cannot ask; allow it in agy's settings.json permissions or spawn with sandbox danger-full-access)"
 	default:
