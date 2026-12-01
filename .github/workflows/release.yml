@@ -31,6 +31,28 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      # The binaries carry the standard library they are built with, so a
+      # release on an older patch of Go ships what its successor fixed. Refuse
+      # to build unless go.mod's toolchain line names the newest release of its
+      # Go version (go.dev/dl lists the newest of each supported one). The
+      # .rpm and Arch jobs build with at least that Go (GOTOOLCHAIN=auto in the
+      # spec and the PKGBUILD).
+      - name: Check the Go toolchain is current
+        run: |
+          set -euo pipefail
+          have=$(go env GOVERSION)
+          minor=$(sed -E 's/^go([0-9]+[.][0-9]+).*/\1/' <<< "$have")
+          latest=$(curl -fsSL 'https://go.dev/dl/?mode=json' |
+            jq -r --arg m "go$minor" '[.[] | select(.stable) | .version | select(. == $m or startswith($m + "."))][0] // empty')
+          if [[ -z "$latest" ]]; then
+            echo "::error::go.dev/dl lists no supported Go $minor release; move go.mod to a supported Go"
+            exit 1
+          fi
+          if [[ "$have" != "$latest" ]]; then
+            echo "::error::go.mod builds with $have, but $latest is out; update go.mod's toolchain line"
+            exit 1
+          fi
+          echo "Building with $have, the newest Go $minor release"
       - name: Check the tag
         id: version
         run: |
