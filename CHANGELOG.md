@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.8] — 2026-12-01
+
 ### Added
 
 - **Windows on ARM** — releases include `switchworks-windows-aarch64-setup.exe` and
@@ -70,9 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   advisories). It also corrects the ACP section: goose saves each session's MCP servers, the fleet
   token in their environment included, in its session database; the token works only while the
   session runs on that node.
-
 - **Go 1.27.4** — Builds use Go 1.27.4, which fixes GO-2026-6859 in `net/http`.
-
 
 ## [0.1.7] — 2026-10-28
 
@@ -529,7 +529,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Running sessions grow without bound** — Only ended sessions are deleted.
 - **Web UI tested in Chromium only** — Safari on iOS has not been tried.
 
-[Unreleased]: https://github.com/jm2/switchworks/compare/v0.1.7...HEAD
+[Unreleased]: https://github.com/jm2/switchworks/compare/v0.1.8...HEAD
+[0.1.8]: https://github.com/jm2/switchworks/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/jm2/switchworks/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/jm2/switchworks/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/jm2/switchworks/compare/v0.1.4...v0.1.5
