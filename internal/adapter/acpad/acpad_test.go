@@ -461,6 +461,10 @@ func TestFailuresAndStopReasons(t *testing.T) {
 	if tc := r.turn(t, h, "FAIL"); tc.Status != "failed" || tc.Error != "provider error: no API key" {
 		t.Fatalf("fail turn %+v", tc)
 	}
+	// goose's turn_failed data adds nothing to the message.
+	if tc := r.turn(t, h, "GOOSEERR"); tc.Status != "failed" || tc.Error != "model request failed: rate limited" {
+		t.Fatalf("goose error turn %+v", tc)
+	}
 	if tc := r.turn(t, h, "REFUSE"); tc.Status != "failed" || !strings.Contains(tc.Error, "refused") {
 		t.Fatalf("refuse turn %+v", tc)
 	}

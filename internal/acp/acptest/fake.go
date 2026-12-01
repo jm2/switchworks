@@ -26,6 +26,7 @@
 //   - "CRASH":   exits mid-turn
 //   - "REFUSE":  stops with "refusal"
 //   - "FAIL":    answers session/prompt with an error
+//   - "GOOSEERR": streams an error, then fails with goose's turn_failed data
 //   - "LATEPERM": ends the turn, then asks permission with no turn running;
 //     the answer is kept in the session's LatePerm
 //   - with image blocks: replies "echo: <prompt>" plus each image's type,
@@ -499,6 +500,15 @@ func (a *agent) turn(id json.RawMessage, s *Session, text string, images [][]byt
 		}
 		msg(r)
 		finish("end_turn", r)
+	case strings.Contains(text, "GOOSEERR"):
+		// Like goose 1.57 and later: the error text streams, then the
+		// prompt fails with {"reason":"turn_failed"} as its data.
+		a.mu.Lock()
+		delete(a.cancel, sid)
+		a.mu.Unlock()
+		msg("model request failed: rate limited")
+		a.send(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32603,
+			"message": "model request failed: rate limited", "data": map[string]any{"reason": "turn_failed"}}})
 	case strings.Contains(text, "FAIL"):
 		a.mu.Lock()
 		delete(a.cancel, sid)

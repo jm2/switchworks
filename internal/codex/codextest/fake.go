@@ -87,10 +87,11 @@ type server struct {
 type turn struct {
 	id      string
 	thread  string
-	stop    chan string // receives "interrupted" or steer text
-	images  [][]byte    // image inputs, read when the turn started
-	content []any       // the input as sent, echoed in the userMessage item
-	policy  string      // the approval policy it runs with
+	stop    chan string   // receives "interrupted" or steer text
+	done    chan struct{} // closed once turn/completed is sent
+	images  [][]byte      // image inputs, read when the turn started
+	content []any         // the input as sent, echoed in the userMessage item
+	policy  string        // the approval policy it runs with
 	// override is the turn's approvalPolicy override, if any.
 	override string
 }
@@ -321,7 +322,7 @@ func (s *server) handle(line []byte) {
 		if o := str("approvalPolicy"); o != "" {
 			s.policy[tid] = o
 		}
-		t := &turn{id: fmt.Sprintf("turn-%d", s.turnSeq), thread: tid, stop: make(chan string, 4), images: images, content: content,
+		t := &turn{id: fmt.Sprintf("turn-%d", s.turnSeq), thread: tid, stop: make(chan string, 4), done: make(chan struct{}), images: images, content: content,
 			policy: s.policy[tid], override: cmp.Or(str("approvalPolicy"), "none")}
 		s.turns[tid] = t
 		s.mu.Unlock()
@@ -366,10 +367,18 @@ func (s *server) handle(line []byte) {
 		s.mu.Lock()
 		t := s.turns[tid]
 		s.mu.Unlock()
-		s.reply(m.ID, map[string]any{})
-		if t != nil {
-			t.stop <- "interrupted"
+		if t == nil {
+			// Like app-server 0.169 and later.
+			s.fail(m.ID, -32600, "no active turn to interrupt")
+			return
 		}
+		t.stop <- "interrupted"
+		// Like app-server 0.171 and later: the reply waits for the turn
+		// to end.
+		go func() {
+			<-t.done
+			s.reply(m.ID, map[string]any{})
+		}()
 	default:
 		s.fail(m.ID, -32600, "Invalid request: unknown variant `"+m.Method+"`")
 	}
@@ -433,6 +442,7 @@ func (s *server) runTurn(t *turn, text string) {
 			delete(s.turns, t.thread)
 		}
 		s.mu.Unlock()
+		close(t.done)
 	}()
 	s.note("thread/status/changed", map[string]any{"threadId": t.thread, "status": map[string]any{"type": "active", "activeFlags": []any{}}})
 	s.note("turn/started", map[string]any{"threadId": t.thread, "turn": map[string]any{"id": t.id, "items": []any{}, "status": "inProgress", "error": nil}})
@@ -478,6 +488,11 @@ func (s *server) runTurn(t *turn, text string) {
 		s.note("serverRequest/resolved", map[string]any{"threadId": t.thread, "requestId": json.RawMessage(fmt.Sprintf("%d", s.nextReq))})
 		s.note("thread/status/changed", map[string]any{"threadId": t.thread, "status": map[string]any{"type": "active", "activeFlags": []any{}}})
 		reply = "approval decision: " + d.Decision
+	case strings.Contains(text, "LINGER"):
+		// Takes a while to wind down once interrupted.
+		<-t.stop
+		time.Sleep(2 * time.Second)
+		status, reply = "interrupted", ""
 	case strings.Contains(text, "SLOW"):
 		select {
 		case msg := <-t.stop:

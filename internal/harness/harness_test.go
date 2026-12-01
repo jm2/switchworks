@@ -43,3 +43,24 @@ func TestRegistry(t *testing.T) {
 		t.Fatal("goose not built in")
 	}
 }
+
+// goose's default environment turns its slash commands off; node.json's env
+// adds to it and can turn them back on.
+func TestGooseEnv(t *testing.T) {
+	if got := acpConfigs(Options{})["goose"].Env; !reflect.DeepEqual(got, map[string]string{"GOOSE_SLASH_COMMANDS_ENABLED": "false"}) {
+		t.Fatalf("default env %v", got)
+	}
+	o := Options{ACP: map[string]ACPAgent{"goose": {Env: map[string]string{"GOOSE_PROVIDER": "deepseek", "GOOSE_SLASH_COMMANDS_ENABLED": "true"}}}}
+	if got := acpConfigs(o)["goose"].Env; !reflect.DeepEqual(got, map[string]string{"GOOSE_PROVIDER": "deepseek", "GOOSE_SLASH_COMMANDS_ENABLED": "true"}) {
+		t.Fatalf("env %v", got)
+	}
+	o = Options{ACP: map[string]ACPAgent{"goose": {Env: map[string]string{"GOOSE_PROVIDER": "deepseek"}}}}
+	if got := acpConfigs(o)["goose"].Env["GOOSE_SLASH_COMMANDS_ENABLED"]; got != "false" {
+		t.Fatalf("slash commands %q with node.json env", got)
+	}
+	// Each config gets its own map.
+	acpConfigs(Options{})["goose"].Env["X"] = "1"
+	if _, ok := acpConfigs(Options{})["goose"].Env["X"]; ok {
+		t.Fatal("goose's default env is shared")
+	}
+}
