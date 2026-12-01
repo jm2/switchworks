@@ -5,6 +5,15 @@
 Switchworks is alpha software (v0.1). Security fixes land on `main` and are included in the
 next tagged release. Report vulnerabilities in `main` and the latest release.
 
+## Known vulnerabilities in what Switchworks is built with
+
+Switchworks uses only the Go standard library, so its exposure is the Go release it is built
+with. govulncheck scans `main` on every push and pull request and daily, and daily the binaries
+in the latest release's packages ([`govulncheck.yml`](.github/workflows/govulncheck.yml)); a
+vulnerability in the release opens an issue, and the fix ships in a release built with a fixed
+Go. A release builds only with the newest patch of the Go version `go.mod` names. Dependabot
+checks the Go module and the GitHub Actions daily, and opens security updates at once.
+
 ## Reporting a vulnerability
 
 Use GitHub's private vulnerability reporting for

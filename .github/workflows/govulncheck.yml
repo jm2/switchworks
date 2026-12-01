@@ -1,0 +1,128 @@
+name: govulncheck
+# Every action is pinned to a full commit SHA; Dependabot keeps the pins and
+# their version comments current.
+#
+# Daily, on main and on the latest release. CI scans main on every push and
+# pull request, but an advisory published between pushes would wait for the
+# next one: the source job scans main with the toolchain go.mod names, and a
+# failed run notifies the repository owner. The release job scans the Go
+# binaries in the latest release's packages, which carry the standard library
+# and modules they were built with: a vulnerability there is fixed by
+# rebuilding and releasing, not on main, so it keeps one issue open listing
+# the advisories (build-aux/ci/govulncheck-release.py), comments when the list
+# changes, and closes the issue once the latest release is clean.
+on:
+  schedule:
+    - cron: "29 6 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: govulncheck
+  cancel-in-progress: false
+jobs:
+  source:
+    name: Scan main
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      # As in ci.yml: GOTOOLCHAIN fetches a newer Go just to build govulncheck,
+      # and the scan runs with the go.mod toolchain.
+      - name: Install govulncheck
+        working-directory: ${{ runner.temp }}
+        env:
+          GOTOOLCHAIN: auto
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+
+      - name: Scan
+        run: |
+          go version
+          "$(go env GOPATH)/bin/govulncheck" ./...
+
+  release:
+    name: Scan the latest release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install govulncheck
+        working-directory: ${{ runner.temp }}
+        env:
+          GOTOOLCHAIN: auto
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+
+      - name: Install bsdtar
+        run: sudo apt-get update -q && sudo apt-get install -y -q libarchive-tools
+
+      - name: Scan, and open, update or close the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          title="The latest release has known vulnerabilities: rebuild and release"
+          tag=$(gh release view --repo "$REPOSITORY" --json tagName --jq .tagName)
+          gh release download "$tag" --repo "$REPOSITORY" --dir assets --pattern SHA256SUMS.txt \
+            --pattern '*.tar.gz' --pattern '*.zip' --pattern '*.deb' --pattern '*.rpm' --pattern '*.pkg.tar.zst'
+          # The step's shell runs with -e: take the status in an OR-list.
+          status=0
+          GOVULNCHECK="$(go env GOPATH)/bin/govulncheck" \
+            python3 build-aux/ci/govulncheck-release.py --tag "$tag" assets > report.md || status=$?
+          cat report.md
+          # 0: no known vulnerability; 3: some; anything else (2: the assets
+          # couldn't be checked, 1: the script failed) fails the job and leaves
+          # the issue alone.
+          number=$(gh issue list --repo "$REPOSITORY" --state open --search "in:title \"$title\"" \
+                     --json number,title --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+          case $status in
+            0)
+              if [ -n "$number" ]; then
+                gh issue close "$number" --repo "$REPOSITORY" \
+                  --comment "The Go binaries in $tag have no known vulnerabilities (run ${GITHUB_RUN_ID})."
+              fi
+              exit 0 ;;
+            3) ;;
+            *) echo "govulncheck-release.py exited $status; no issue updated" >&2; exit 1 ;;
+          esac
+          {
+            echo "The Go binaries in the latest release, $tag, have known vulnerabilities in the standard"
+            echo "library or the modules they were built with. main may already be fixed: the fix reaches"
+            echo "users in a release built with a fixed Go (go.mod's toolchain line) and fixed modules."
+            echo
+            cat report.md
+            echo
+            echo "_Updated by the govulncheck workflow, run ${GITHUB_RUN_ID}._"
+          } > body.md
+          if [ -n "$number" ]; then
+            # Editing an issue notifies no one: when the table's rows (one per
+            # advisory) differ from the issue's, say so in a comment, which does.
+            # Comment before the edit: should the edit fail, the next run comments
+            # again rather than never.
+            rows() { tr -d '\r' | grep '^| `' || true; }
+            gh issue view "$number" --repo "$REPOSITORY" --json body --jq .body | rows > old-rows.md
+            if ! rows < report.md | cmp -s old-rows.md -; then
+              { echo "The list changed (run ${GITHUB_RUN_ID}):"; echo; cat report.md; } > comment.md
+              gh issue comment "$number" --repo "$REPOSITORY" --body-file comment.md
+            fi
+            gh issue edit "$number" --repo "$REPOSITORY" --body-file body.md
+          else
+            gh issue create --repo "$REPOSITORY" --title "$title" --label dependencies --body-file body.md
+          fi
