@@ -101,8 +101,10 @@ def go_binaries(root):
             head = f.read(4)
         if not head.startswith(MAGIC):
             continue
-        # `go version FILE` succeeds only for a Go binary.
-        if run(["go", "version", str(path)]).returncode == 0:
+        # `go version FILE` prints "FILE: goX.Y.Z" for a Go binary; for another
+        # executable it says why on stderr, and still exits 0.
+        r = run(["go", "version", str(path)])
+        if r.returncode == 0 and r.stdout.decode().startswith(f"{path}: go"):
             yield path
 
 
