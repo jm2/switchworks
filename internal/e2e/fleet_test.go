@@ -251,10 +251,12 @@ func TestFleetHopLimit(t *testing.T) {
 	coordDir := t.TempDir()
 	work := t.TempDir()
 	co := startCoordinator(t, coordDir, "127.0.0.1:0", "127.0.0.1:0", func(c *coord.Config) { c.Guards.MaxHops = 8 })
-	defer co.stop()
+	// Cleanups rather than defers, which would run first: the failure
+	// dump below needs the coordinator up to list the messages.
+	t.Cleanup(co.stop)
 	c := apiClient(t, coordDir)
 	_, _, nd := enrollHost(t, c, "devbox")
-	defer func() { nd.stop(t) }()
+	t.Cleanup(func() { nd.stop(t) })
 	waitOnline(t, c, "devbox")
 
 	// "ping" forwards whatever it gets to "pong" and vice versa (each turn
