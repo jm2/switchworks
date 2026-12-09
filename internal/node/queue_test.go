@@ -657,3 +657,99 @@ func TestRequestAfterEvents(t *testing.T) {
 		t.Fatalf("the coordinator got %v: the request before the session's events", got)
 	}
 }
+
+// A fleet request waits for a delivery in flight into its session: a fast
+// turn can call a fleet tool before Deliver returns, and the coordinator
+// needs the message.delivered events (the turn's hop count) first.
+func TestRequestWaitsForDelivery(t *testing.T) {
+	for _, mode := range []string{model.ModeQueue, model.ModeSteer} {
+		t.Run(mode, func(t *testing.T) {
+			gate := make(chan struct{})
+			h := &queueHandle{status: model.StatusIdle, gate: gate}
+			if mode == model.ModeSteer {
+				h.status, h.steer = model.StatusActive, true
+			}
+			n, s := queueNode(t, h)
+			n.reqs = map[string]chan reqReply{}
+			ours, theirs := net.Pipe()
+			defer ours.Close()
+			defer theirs.Close()
+			n.conn = wire.NewConn(ours)
+
+			id := ulid.New()
+			go n.handleCmd(wire.Cmd{Op: wire.OpDeliver, Session: s.rec.ID,
+				Message: &wire.MessageCmd{ID: id, From: "devbox/b", Text: "hi", Mode: mode}})
+			eventually(t, "the delivery in flight", func() bool {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				return s.inflight > 0
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go func() { _, _ = n.request(ctx, wire.ReqSend, s.rec.ID, json.RawMessage(`{}`)) }()
+			envs := make(chan wire.Envelope, 16)
+			coord := wire.NewConn(theirs)
+			go func() {
+				defer close(envs)
+				for {
+					env, err := coord.Recv()
+					if err != nil {
+						return
+					}
+					envs <- env
+				}
+			}()
+			select {
+			case env := <-envs:
+				t.Fatalf("the coordinator got %s while the delivery was in flight", env.Type)
+			case <-time.After(100 * time.Millisecond):
+			}
+			close(gate)
+			delivered := false
+			for env := range envs {
+				switch env.Type {
+				case wire.TEvents:
+					p, err := wire.Decode[wire.Events](env)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, ev := range p.Events {
+						if ev.Kind == model.KindMessageDelivered && strings.Contains(string(ev.Payload), id) {
+							delivered = true
+						}
+					}
+				case wire.TCmd:
+					if !delivered {
+						t.Fatal("the request reached the coordinator before the message's message.delivered")
+					}
+					return
+				}
+			}
+			t.Fatal("the connection closed before the request arrived")
+		})
+	}
+}
+
+// The wait is bounded: a delivery that never returns holds a request back
+// for deliveryWait at most.
+func TestRequestDeliveryWaitBounded(t *testing.T) {
+	old := deliveryWait
+	deliveryWait = 50 * time.Millisecond
+	defer func() { deliveryWait = old }()
+	_, s := queueNode(t, &queueHandle{})
+	s.mu.Lock()
+	s.beginDeliveryLocked()
+	s.mu.Unlock()
+	start := time.Now()
+	s.waitDeliveries(context.Background())
+	if d := time.Since(start); d < deliveryWait || d > 2*time.Second {
+		t.Fatalf("waited %s, want about %s", d, deliveryWait)
+	}
+	s.mu.Lock()
+	s.endDeliveryLocked()
+	done := s.inflightDone
+	s.mu.Unlock()
+	if done != nil {
+		t.Fatal("inflightDone kept after the last delivery ended")
+	}
+}
