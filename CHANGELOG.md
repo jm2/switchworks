@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Go 1.27.5** — Builds use Go 1.27.5, which fixes security issues in `net/http`,
+  `encoding/json`, `mime` and `mime/multipart`.
+
 ## [0.1.8] — 2026-12-01
 
 ### Added
