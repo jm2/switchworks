@@ -288,6 +288,13 @@ var errNoCoordinator = errors.New("coordinator unreachable (the node is reconnec
 // request sends a fleet operation to the coordinator and waits for its
 // answer.
 func (n *Node) request(ctx context.Context, op, sessionID string, args json.RawMessage) (wire.Result, error) {
+	// The session's events go first (below). A delivery still in flight
+	// records which messages went in when Deliver returns, which a fast
+	// turn's tool call can beat: wait for it.
+	s, serr := n.session(sessionID)
+	if serr == nil {
+		s.waitDeliveries(ctx)
+	}
 	n.connMu.Lock()
 	c := n.conn
 	n.connMu.Unlock()
@@ -309,7 +316,7 @@ func (n *Node) request(ctx context.Context, op, sessionID string, args json.RawM
 	// (its hop count) before it routes what the turn sends.
 	n.sendMu.Lock()
 	sent := true
-	if s, err := n.session(sessionID); err == nil {
+	if serr == nil {
 		sent = n.sendEvents(c, s)
 	}
 	if sent {

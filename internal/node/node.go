@@ -312,6 +312,13 @@ type session struct {
 	steering bool
 	stepping bool // stepSteers is running
 	steerBuf []*steerReq
+	// Harness deliveries in flight (a new turn's input or a steer):
+	// inflightDone is closed once the last of them has recorded its
+	// message.delivered events. A fleet request from the session waits for
+	// it (see waitDeliveries), since a fast turn can call a fleet tool
+	// before Deliver has returned.
+	inflight     int
+	inflightDone chan struct{}
 	// solo holds queued messages that failed in a batch: each is retried
 	// on its own, so only one that fails alone is reported failed.
 	solo map[string]bool
@@ -416,6 +423,49 @@ func (s *session) steeredLocked(into string, ids []string) {
 				s.appendLocked(model.KindMessageSeen, model.MessageSeen{MessageID: id, TurnID: d.id, ItemID: d.reply})
 			}
 		}
+	}
+}
+
+// beginDeliveryLocked and endDeliveryLocked bracket a harness delivery; the
+// end comes after its message.delivered events are recorded, under the
+// same hold of s.mu.
+func (s *session) beginDeliveryLocked() {
+	if s.inflight == 0 {
+		s.inflightDone = make(chan struct{})
+	}
+	s.inflight++
+}
+
+func (s *session) endDeliveryLocked() {
+	s.inflight--
+	if s.inflight == 0 {
+		close(s.inflightDone)
+		s.inflightDone = nil
+	}
+}
+
+// deliveryWait bounds how long a fleet request waits for its session's
+// deliveries in flight; a variable so tests can shorten it.
+var deliveryWait = 5 * time.Second
+
+// waitDeliveries waits until no delivery into s is in flight, at most
+// deliveryWait or until ctx ends. A turn can call a fleet tool as soon as
+// the harness has its input, before Deliver returns and the node records
+// which messages went in; the coordinator counts the turn's hops from
+// those (message.delivered), so they must reach it before the request.
+func (s *session) waitDeliveries(ctx context.Context) {
+	s.mu.Lock()
+	done := s.inflightDone
+	s.mu.Unlock()
+	if done == nil {
+		return
+	}
+	t := time.NewTimer(deliveryWait)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	case <-t.C:
 	}
 }
 
@@ -1913,6 +1963,7 @@ func (n *Node) flushSteers(s *session, h adapter.Handle) {
 		// The turn they go into: the one running now. Read after Deliver,
 		// it could be a later one, or none.
 		into := s.activeTurn
+		s.beginDeliveryLocked()
 		s.mu.Unlock()
 		for _, r := range expired {
 			r.done <- errExpired
@@ -1927,10 +1978,10 @@ func (n *Node) flushSteers(s *session, h adapter.Handle) {
 			err = errUnknown
 		}
 		cancel()
+		s.mu.Lock()
 		if err == nil {
 			// Reported here, with the turn they went into, before that
 			// turn's completion can be: message.seen never comes first.
-			s.mu.Lock()
 			s.flushDeltaLocked()
 			ids := make([]string, len(batch))
 			for i, r := range batch {
@@ -1939,7 +1990,10 @@ func (n *Node) flushSteers(s *session, h adapter.Handle) {
 					Mode: model.ModeSteer, Attachments: r.msg.Attachments})
 			}
 			s.steeredLocked(into, ids)
-			s.mu.Unlock()
+		}
+		s.endDeliveryLocked()
+		s.mu.Unlock()
+		if err == nil {
 			n.wakeSender()
 		}
 		if errors.Is(err, errUnknown) {
@@ -2107,6 +2161,7 @@ func (n *Node) tryDeliver(s *session) {
 			return
 		}
 		s.delivering, s.redeliver = true, false
+		s.beginDeliveryLocked()
 		s.markLocked(batch, true)
 		h := s.h
 		id := s.rec.ID
@@ -2200,6 +2255,7 @@ func (n *Node) tryDeliver(s *session) {
 			}
 		}
 		s.leftLocked(left)
+		s.endDeliveryLocked() // after announceLocked's message.delivered
 		path, tries := s.rec.Path, s.busyTries
 		s.mu.Unlock()
 		n.wakeSender()

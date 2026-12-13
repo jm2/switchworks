@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`max_hops` could count short** — A turn that called a fleet tool at once, before the node had
+  recorded which messages started it, had its message counted from the session's previous turn,
+  so it came out short; under load a chain could run past the limit. A fleet call now waits
+  (up to 5 seconds) for a delivery into its session still in flight, so the coordinator has the
+  turn's messages first. This was the cause of `TestFleetHopLimit` failing now and then in CI.
+
 ### Security
 
 - **Go 1.27.5** — Builds use Go 1.27.5, which fixes security issues in `net/http`,
