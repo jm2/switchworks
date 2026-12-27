@@ -13,7 +13,7 @@
 
 Name:           switchworks
 # Packit replaces Version with the release tag minus its "v" (see .packit.yaml).
-Version:        0.1.8
+Version:        0.1.9
 Release:        1%{?dist}
 Summary:        Control plane for coding agents across your machines
 
@@ -99,6 +99,9 @@ EOF
 %{_datadir}/icons/hicolor/scalable/apps/io.github.jm2.Switchworks.svg
 
 %changelog
+* Sun Dec 27 2026 Switchworks Contributors - 0.1.9-1
+- Update to 0.1.9.
+
 * Tue Dec 01 2026 Switchworks Contributors - 0.1.8-1
 - Update to 0.1.8.
 
