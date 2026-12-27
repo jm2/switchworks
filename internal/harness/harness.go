@@ -147,11 +147,12 @@ func EnforcesSandbox(name string) bool {
 }
 
 // TakesImages reports whether a harness can be given image attachments:
-// Codex (localImage inputs) and ACP agents (image content blocks, sent only
-// when the agent advertises promptCapabilities.image; each session reports
-// that in Caps.Images). agy's headless input documents text only.
+// Codex (localImage inputs) and ACP agents including agy acp (image
+// content blocks, sent only when the agent advertises
+// promptCapabilities.image; each session reports that in Caps.Images).
+// Headless agy input is text only and reports Caps.Images false.
 func TakesImages(name string) bool {
-	return name != agyad.Harness
+	return true
 }
 
 // Available returns the harnesses whose binaries resolve on this host.

@@ -22,9 +22,12 @@ import (
 	"unicode"
 
 	"github.com/jm2/switchworks/internal/adapter"
+	"github.com/jm2/switchworks/internal/adapter/agyad"
+	"github.com/jm2/switchworks/internal/adapter/codexad"
 	"github.com/jm2/switchworks/internal/attach"
 	"github.com/jm2/switchworks/internal/harness"
 	"github.com/jm2/switchworks/internal/model"
+	"github.com/jm2/switchworks/internal/paths"
 	"github.com/jm2/switchworks/internal/render"
 )
 
@@ -243,12 +246,16 @@ func VisionMain(args []string, stdout, stderr io.Writer) int {
 	stdout, stderr = terminal(stdout, stderr)
 	fs := flag.NewFlagSet("dev vision-probe", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	h := fs.String("harness", "codex", "harness: codex, goose, or the name given with -acp-bin (agy cannot take images)")
+	h := fs.String("harness", "codex", "harness: codex, agy, goose, or the name given with -acp-bin")
 	modelName := fs.String("model", "", "model override")
 	provider := fs.String("provider", "", "model provider override")
 	cwd := fs.String("cwd", "", "working directory for the session (default: a new empty temporary directory)")
 	codexBin := fs.String("codex-bin", "", "codex binary (default: codex on PATH)")
 	codexHome := fs.String("codex-home", "", "CODEX_HOME for app-server (default: codex's own)")
+	nodeDir := fs.String("node-dir", paths.NodeDir(), "node directory: codex and agy get their settings from its node.json, as the node's sessions do; the -codex-* and -agy-* flags override them")
+	noNode := fs.Bool("no-node-config", false, "ignore node.json: run codex or agy with its own settings")
+	agyBin := fs.String("agy-bin", "", "agy binary (default: agy on PATH)")
+	agyProtocol := fs.String("agy-protocol", "", "agy protocol: auto (default: acp when offered), acp, or headless")
 	gooseBin := fs.String("goose-bin", "", "goose binary (default: goose on PATH)")
 	acpBin := fs.String("acp-bin", "", "run -harness NAME as an ACP agent with this binary")
 	acpArgs := fs.String("acp-args", "acp", "space-separated arguments for -acp-bin")
@@ -276,9 +283,33 @@ func VisionMain(args []string, stdout, stderr io.Writer) int {
 	if *logs {
 		harnessStderr = render.Safe(rawStderr)
 	}
-	opts := harness.Options{CodexBin: *codexBin, Stderr: harnessStderr, Logf: logf, ACP: map[string]harness.ACPAgent{}}
+	opts := harness.Options{Stderr: harnessStderr, Logf: logf, ACP: map[string]harness.ACPAgent{}}
+	if *h == codexad.Harness && !*noNode {
+		if err := nodeCodexOptions(*nodeDir, &opts, stderr); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+	}
+	if *h == agyad.Harness && !*noNode {
+		if err := nodeAgyOptions(*nodeDir, &opts, stderr); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+	}
+	if *codexBin != "" {
+		opts.CodexBin = *codexBin
+	}
 	if *codexHome != "" {
-		opts.CodexEnv = map[string]string{"CODEX_HOME": *codexHome}
+		if opts.CodexEnv == nil {
+			opts.CodexEnv = map[string]string{}
+		}
+		opts.CodexEnv["CODEX_HOME"] = *codexHome
+	}
+	if *agyBin != "" {
+		opts.AgyBin = *agyBin
+	}
+	if *agyProtocol != "" {
+		opts.Agy.Protocol = *agyProtocol
 	}
 	if *gooseBin != "" {
 		opts.ACP["goose"] = harness.ACPAgent{Bin: *gooseBin}
@@ -287,7 +318,7 @@ func VisionMain(args []string, stdout, stderr io.Writer) int {
 		opts.ACP[*h] = harness.ACPAgent{Bin: *acpBin, Args: strings.Fields(*acpArgs)}
 	}
 	if !harness.TakesImages(*h) {
-		fmt.Fprintf(stderr, "%s cannot take images (its headless input is text only)\n", *h)
+		fmt.Fprintf(stderr, "%s cannot take images\n", *h)
 		return 2
 	}
 	dir := *cwd

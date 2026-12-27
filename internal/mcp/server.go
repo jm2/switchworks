@@ -152,7 +152,7 @@ func str(desc string) map[string]any { return map[string]any{"type": "string", "
 
 // imagesProp is the schema of the images argument.
 var imagesProp = map[string]any{"type": "array", "maxItems": 4, "items": map[string]any{"type": "string"},
-	"description": "Image files to attach (screenshots, diagrams): paths of PNG, JPEG, WebP or GIF files inside your working directory (relative to it, or absolute), at most 4, 5 MiB each and 10 MiB in all. Symlinks and files outside your working directory are refused. The recipient's harness must take images (Codex does; agy does not)."}
+	"description": "Image files to attach (screenshots, diagrams): paths of PNG, JPEG, WebP or GIF files inside your working directory (relative to it, or absolute), at most 4, 5 MiB each and 10 MiB in all. Symlinks and files outside your working directory are refused. The recipient's harness must take images (Codex, goose and agy over ACP do; headless agy does not)."}
 
 // filesProp is the schema of the files argument.
 var filesProp = map[string]any{"type": "array", "maxItems": 4, "items": map[string]any{"type": "string"},

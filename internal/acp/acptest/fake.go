@@ -76,6 +76,24 @@ const (
 	// session/load and each turn ("FAIL" counts as a model request made
 	// before the error, and sends it before failing).
 	EnvGooseUsage = "SWK_FAKE_ACP_GOOSEUSAGE"
+	// EnvBothLoadResume makes the fake advertise both loadSession: true and
+	// sessionCapabilities.resume: {}.
+	EnvBothLoadResume = "SWK_FAKE_ACP_BOTH_LOAD_RESUME"
+	// EnvAgy makes the fake emulate agy 1.6.4 (`Antigravity ACP Server`):
+	// both load and resume, default/accept-edits/auto/plan modes (starting
+	// in auto), thought_level config option, allow_once/reject_once-only
+	// permission prompts, per-turn PromptResponse usage, and _meta.antigravity
+	// autoReview/turnUsage metadata.
+	EnvAgy = "SWK_FAKE_ACP_AGY"
+	// EnvAgyNoAuto omits the "auto" mode in EnvAgy mode (emulating an
+	// account/host where Auto is unavailable).
+	EnvAgyNoAuto = "SWK_FAKE_ACP_AGY_NOAUTO"
+	// EnvAgyRejectAuto advertises "auto" in EnvAgy mode but rejects setting
+	// it at runtime (emulating an account-tier rejection).
+	EnvAgyRejectAuto = "SWK_FAKE_ACP_AGY_REJECTAUTO"
+	// EnvAgyAuthErr makes session/new fail with "Authentication required"
+	// in EnvAgy mode.
+	EnvAgyAuthErr = "SWK_FAKE_ACP_AGY_AUTHERR"
 )
 
 // Env returns environment overrides that make a re-executed test binary act
@@ -96,17 +114,19 @@ func MaybeRun() bool {
 
 // Session is the persisted state of one fake session.
 type Session struct {
-	ID         string            `json:"id"`
-	Cwd        string            `json:"cwd"`
-	Mode       string            `json:"mode"`
-	Config     map[string]string `json:"config"`
-	McpServers json.RawMessage   `json:"mcp_servers"`
-	History    [][2]string       `json:"history"` // prompt, reply
-	Loads      int               `json:"loads"`
-	Closed     bool              `json:"closed"`
-	Images     []ImageRec        `json:"images,omitempty"` // image blocks received
-	AccIn      int64             `json:"acc_in,omitempty"` // accumulated usage (EnvGooseUsage)
-	AccOut     int64             `json:"acc_out,omitempty"`
+	ID          string            `json:"id"`
+	Cwd         string            `json:"cwd"`
+	Mode        string            `json:"mode"`
+	Config      map[string]string `json:"config"`
+	McpServers  json.RawMessage   `json:"mcp_servers"`
+	SessionMeta json.RawMessage   `json:"session_meta,omitempty"`
+	History     [][2]string       `json:"history"` // prompt, reply
+	Loads       int               `json:"loads"`
+	Resumes     int               `json:"resumes,omitempty"`
+	Closed      bool              `json:"closed"`
+	Images      []ImageRec        `json:"images,omitempty"` // image blocks received
+	AccIn       int64             `json:"acc_in,omitempty"` // accumulated usage (EnvGooseUsage)
+	AccOut      int64             `json:"acc_out,omitempty"`
 	// LatePerm is the answer to LATEPERM's request: "cancelled",
 	// "selected <optionId>", or "unanswered" after 5 seconds.
 	LatePerm string `json:"late_perm,omitempty"`
@@ -217,6 +237,15 @@ func Run(in io.Reader, out io.Writer, stateDir string) {
 	}
 }
 
+func isAgy() bool { return os.Getenv(EnvAgy) == "1" }
+
+func agyModes() []string {
+	if os.Getenv(EnvAgyNoAuto) == "1" {
+		return []string{"default", "accept-edits", "plan"}
+	}
+	return []string{"default", "accept-edits", "auto", "plan"}
+}
+
 func configOptions(s *Session) []any {
 	sel := func(id string, values ...string) map[string]any {
 		opts := make([]any, 0, len(values))
@@ -224,6 +253,13 @@ func configOptions(s *Session) []any {
 			opts = append(opts, map[string]any{"value": v, "name": v})
 		}
 		return map[string]any{"id": id, "name": id, "type": "select", "currentValue": s.Config[id], "options": opts}
+	}
+	if isAgy() {
+		return []any{
+			sel("mode", agyModes()...),
+			sel("model", "gemini-3-pro", "gemini-3-flash"),
+			sel("thought_level", "None", "Low", "Medium", "High", "Extra", "Max"),
+		}
 	}
 	return []any{
 		sel("provider", "goose", "anthropic", "deepseek"),
@@ -233,6 +269,17 @@ func configOptions(s *Session) []any {
 }
 
 func setup(s *Session) map[string]any {
+	if isAgy() {
+		ms := agyModes()
+		avail := make([]any, 0, len(ms))
+		for _, m := range ms {
+			avail = append(avail, map[string]any{"id": m, "name": m})
+		}
+		return map[string]any{
+			"modes":         map[string]any{"currentModeId": s.Config["mode"], "availableModes": avail},
+			"configOptions": configOptions(s),
+		}
+	}
 	return map[string]any{
 		"modes": map[string]any{"currentModeId": s.Config["mode"], "availableModes": []any{
 			map[string]any{"id": "auto", "name": "auto"}, map[string]any{"id": "approve", "name": "approve"},
@@ -275,6 +322,7 @@ func (a *agent) handle(line []byte) {
 		SessionID  string          `json:"sessionId"`
 		Cwd        string          `json:"cwd"`
 		McpServers json.RawMessage `json:"mcpServers"`
+		Meta       json.RawMessage `json:"_meta"`
 		ModeID     string          `json:"modeId"`
 		ConfigID   string          `json:"configId"`
 		Value      string          `json:"value"`
@@ -292,26 +340,56 @@ func (a *agent) handle(line []byte) {
 	case "initialize":
 		caps := map[string]any{"loadSession": true, "sessionCapabilities": map[string]any{"close": map[string]any{}},
 			"mcpCapabilities": map[string]any{"http": false, "sse": false}}
+		info := map[string]any{"name": "fake-acp", "version": "0.1"}
+		if os.Getenv(EnvBothLoadResume) == "1" {
+			caps["sessionCapabilities"] = map[string]any{"close": map[string]any{}, "resume": map[string]any{}}
+		}
+		if isAgy() {
+			caps = map[string]any{
+				"loadSession": true,
+				"sessionCapabilities": map[string]any{
+					"resume": map[string]any{}, "close": map[string]any{}, "load": map[string]any{},
+					"list": map[string]any{}, "additionalDirectories": map[string]any{}, "fork": map[string]any{},
+				},
+				"mcpCapabilities": map[string]any{"http": true},
+				"_meta": map[string]any{"antigravity": map[string]any{
+					"tier": true, "systemPrompt": map[string]any{"append": true},
+					"autoReview": true, "turnUsage": true,
+				}},
+			}
+			info = map[string]any{"name": "Antigravity ACP Server", "version": "1.6.4"}
+		}
 		if os.Getenv(EnvNoLoad) == "1" {
 			caps = map[string]any{"loadSession": false}
 		}
 		if os.Getenv(EnvResumeOnly) == "1" {
 			caps = map[string]any{"loadSession": false, "sessionCapabilities": map[string]any{"resume": map[string]any{}}}
 		}
-		// Like goose 1.54: images and embedded context, no audio.
-		caps["promptCapabilities"] = map[string]any{"image": os.Getenv(EnvNoImages) != "1", "audio": false, "embeddedContext": true}
+		// Like goose 1.54 and agy 1.6.4: images and embedded context.
+		caps["promptCapabilities"] = map[string]any{"image": os.Getenv(EnvNoImages) != "1", "audio": isAgy(), "embeddedContext": true}
 		a.goose = os.Getenv(EnvGooseUsage) == "1" && p.ClientCapabilities.Meta.Goose.CustomNotifications
 		a.reply(m.ID, map[string]any{"protocolVersion": 1, "agentCapabilities": caps,
-			"authMethods": []any{}, "agentInfo": map[string]any{"name": "fake-acp", "version": "0.1"}})
+			"authMethods": []any{}, "agentInfo": info})
 	case "session/new":
+		if isAgy() && os.Getenv(EnvAgyAuthErr) == "1" {
+			a.fail(m.ID, -32000, "Authentication required")
+			return
+		}
 		if ms, _ := strconv.Atoi(os.Getenv(EnvSlowNew)); ms > 0 {
 			a.mu.Unlock()
 			time.Sleep(time.Duration(ms) * time.Millisecond)
 			a.mu.Lock()
 		}
 		id := fmt.Sprintf("fake_%d", time.Now().UnixNano())
-		s := &Session{ID: id, Cwd: p.Cwd, McpServers: p.McpServers,
-			Config: map[string]string{"mode": "smart_approve", "model": "mock-small", "provider": "goose"}}
+		cfg := map[string]string{"mode": "smart_approve", "model": "mock-small", "provider": "goose"}
+		if isAgy() {
+			startMode := "auto"
+			if os.Getenv(EnvAgyNoAuto) == "1" || os.Getenv(EnvAgyRejectAuto) == "1" {
+				startMode = "default"
+			}
+			cfg = map[string]string{"mode": startMode, "model": "gemini-3-pro", "thought_level": "Medium"}
+		}
+		s := &Session{ID: id, Cwd: p.Cwd, Mode: cfg["mode"], McpServers: p.McpServers, SessionMeta: p.Meta, Config: cfg}
 		a.sessions[id] = s
 		a.save(s)
 		r := setup(s)
@@ -324,8 +402,13 @@ func (a *agent) handle(line []byte) {
 			a.fail(m.ID, -32002, "session not found: "+p.SessionID)
 			return
 		}
-		s.Loads++
+		if m.Method == "session/resume" {
+			s.Resumes++
+		} else {
+			s.Loads++
+		}
 		s.McpServers = p.McpServers
+		s.SessionMeta = p.Meta
 		a.save(s)
 		if m.Method == "session/load" {
 			for _, turn := range s.History {
@@ -336,6 +419,10 @@ func (a *agent) handle(line []byte) {
 		a.reply(m.ID, setup(s))
 		a.gooseUsage(s)
 	case "session/set_mode":
+		if isAgy() && p.ModeID == "auto" && os.Getenv(EnvAgyRejectAuto) == "1" {
+			a.fail(m.ID, -32602, "auto mode is not available for this account")
+			return
+		}
 		if s := a.load(p.SessionID); s != nil {
 			s.Config["mode"] = p.ModeID
 			s.Mode = p.ModeID
@@ -346,6 +433,10 @@ func (a *agent) handle(line []byte) {
 		s := a.load(p.SessionID)
 		if s == nil {
 			a.fail(m.ID, -32002, "no session")
+			return
+		}
+		if isAgy() && p.ConfigID == "mode" && p.Value == "auto" && os.Getenv(EnvAgyRejectAuto) == "1" {
+			a.fail(m.ID, -32602, "auto mode is not available for this account")
 			return
 		}
 		valid := false
@@ -452,13 +543,21 @@ func (a *agent) requestPermission(sid string, toolCall map[string]any) chan json
 	ch := make(chan json.RawMessage, 1)
 	a.waiting[id] = ch
 	a.mu.Unlock()
+	opts := []any{
+		map[string]any{"optionId": "allow_always", "name": "Always", "kind": "allow_always"},
+		map[string]any{"optionId": "allow_once", "name": "Once", "kind": "allow_once"},
+		map[string]any{"optionId": "reject_once", "name": "No", "kind": "reject_once"},
+		map[string]any{"optionId": "reject_always", "name": "Never", "kind": "reject_always"},
+	}
+	if isAgy() {
+		// agy 1.6.4 offers allow_once and reject_once only.
+		opts = []any{
+			map[string]any{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+			map[string]any{"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
+		}
+	}
 	a.send(map[string]any{"jsonrpc": "2.0", "id": id, "method": "session/request_permission", "params": map[string]any{
-		"sessionId": sid, "toolCall": toolCall, "options": []any{
-			map[string]any{"optionId": "allow_always", "name": "Always", "kind": "allow_always"},
-			map[string]any{"optionId": "allow_once", "name": "Once", "kind": "allow_once"},
-			map[string]any{"optionId": "reject_once", "name": "No", "kind": "reject_once"},
-			map[string]any{"optionId": "reject_always", "name": "Never", "kind": "reject_always"},
-		}}})
+		"sessionId": sid, "toolCall": toolCall, "options": opts}})
 	return ch
 }
 
@@ -487,6 +586,17 @@ func (a *agent) turn(id json.RawMessage, s *Session, text string, images [][]byt
 		a.save(s)
 		a.gooseUsage(s)
 		a.mu.Unlock()
+		if isAgy() {
+			// Per-turn usage where each turn can be larger than the last.
+			in := u * 10
+			out := u
+			cached := in / 2
+			thought := u / 2
+			a.reply(id, map[string]any{"stopReason": stop, "usage": map[string]any{
+				"totalTokens": in + out + thought, "inputTokens": in, "outputTokens": out,
+				"cachedReadTokens": cached, "thoughtTokens": thought}})
+			return
+		}
 		a.reply(id, map[string]any{"stopReason": stop, "usage": map[string]any{
 			"totalTokens": u, "inputTokens": u - u/10, "outputTokens": u / 10, "cachedReadTokens": u / 4}})
 	}
@@ -500,6 +610,17 @@ func (a *agent) turn(id json.RawMessage, s *Session, text string, images [][]byt
 		}
 		msg(r)
 		finish("end_turn", r)
+	case strings.Contains(text, "TURNUSAGEFAIL"):
+		a.mu.Lock()
+		delete(a.cancel, sid)
+		a.mu.Unlock()
+		a.update(sid, map[string]any{
+			"sessionUpdate": "usage_update", "used": 500, "size": 1000000,
+			"_meta": map[string]any{"antigravity": map[string]any{
+				"turnUsage": map[string]any{"inputTokens": 400, "cachedReadTokens": 100, "outputTokens": 60, "thoughtTokens": 20, "totalTokens": 480},
+			}},
+		})
+		a.send(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32603, "message": "provider failed mid-turn"}})
 	case strings.Contains(text, "GOOSEERR"):
 		// Like goose 1.57 and later: the error text streams, then the
 		// prompt fails with {"reason":"turn_failed"} as its data.
@@ -550,6 +671,88 @@ func (a *agent) turn(id json.RawMessage, s *Session, text string, images [][]byt
 		msg("stuck")
 		<-cancel
 		select {} // ignore the cancel forever
+	case strings.Contains(text, "AUTOREVIEW"):
+		meta := map[string]any{"antigravity": map[string]any{"autoReview": map[string]any{
+			"decision": "ask", "mode": "auto", "reason": "command touches outside workspace",
+			"trigger": map[string]any{"type": "default_fallback"},
+		}}}
+		tc := map[string]any{"toolCallId": "tc-ar", "name": "run_command", "title": "run_command · rm /tmp/x",
+			"kind": "execute", "status": "pending", "rawInput": map[string]any{"CommandLine": "rm /tmp/x"}, "_meta": meta}
+		a.update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tc-ar", "name": "run_command",
+			"title": "run_command · rm /tmp/x", "kind": "execute", "status": "pending",
+			"rawInput": map[string]any{"CommandLine": "rm /tmp/x"}, "_meta": meta})
+		outcome, opt := a.ask(sid, tc, cancel)
+		if outcome == "selected" && strings.HasPrefix(opt, "allow") {
+			a.update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc-ar", "status": "completed"})
+			msg("approved " + opt)
+			finish("end_turn", "approved "+opt)
+		} else {
+			a.update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc-ar", "status": "failed"})
+			msg("declined")
+			finish("end_turn", "declined")
+		}
+	case strings.Contains(text, "WRITEPERM"):
+		tc := map[string]any{"toolCallId": "tc-wr", "name": "write_to_file", "title": "write_to_file",
+			"kind": "edit", "status": "pending", "rawInput": map[string]any{"TargetFile": "/w/out.txt"}}
+		a.update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tc-wr", "name": "write_to_file",
+			"title": "write_to_file", "kind": "edit", "status": "pending", "rawInput": map[string]any{"TargetFile": "/w/out.txt"}})
+		outcome, opt := a.ask(sid, tc, cancel)
+		if outcome == "selected" && strings.HasPrefix(opt, "allow") {
+			a.update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc-wr", "status": "completed"})
+			msg("wrote")
+			finish("end_turn", "wrote")
+		} else {
+			a.update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc-wr", "status": "failed"})
+			msg("write denied")
+			finish("end_turn", "write denied")
+		}
+	case strings.Contains(text, "READPERM"):
+		tc := map[string]any{"toolCallId": "tc-rd", "name": "view_file", "title": "view_file /etc/hosts",
+			"kind": "read", "status": "pending", "rawInput": map[string]any{"AbsolutePath": "/etc/hosts"}}
+		a.update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tc-rd", "name": "view_file",
+			"title": "view_file /etc/hosts", "kind": "read", "status": "pending", "rawInput": map[string]any{"AbsolutePath": "/etc/hosts"}})
+		outcome, opt := a.ask(sid, tc, cancel)
+		if outcome == "selected" && strings.HasPrefix(opt, "allow") {
+			a.update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc-rd", "status": "completed"})
+			msg("read allowed")
+			finish("end_turn", "read allowed")
+		} else {
+			a.update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc-rd", "status": "failed"})
+			msg("read denied")
+			finish("end_turn", "read denied")
+		}
+	case strings.Contains(text, "LAZYMCP"):
+		rawIn := map[string]any{"ServerName": "swk", "ToolName": "fleet_list", "Arguments": map[string]any{"host": "devbox"}}
+		tc := map[string]any{"toolCallId": "tc-lmcp", "name": "call_mcp_tool", "title": "call_mcp_tool",
+			"kind": "other", "status": "pending", "rawInput": rawIn}
+		a.update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tc-lmcp", "name": "call_mcp_tool",
+			"title": "call_mcp_tool", "kind": "other", "status": "pending", "rawInput": rawIn})
+		outcome, opt := a.ask(sid, tc, cancel)
+		if outcome != "selected" || !strings.HasPrefix(opt, "allow") {
+			a.update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc-lmcp", "status": "failed"})
+			finish("cancelled", "")
+			return
+		}
+		a.update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc-lmcp", "status": "completed",
+			"content": []any{map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": "2 sessions"}}}})
+		msg("lazy mcp " + opt)
+		finish("end_turn", "lazy mcp "+opt)
+	case strings.Contains(text, "EAGERMCP"):
+		rawIn := map[string]any{"to": "devbox/b", "text": "hi"}
+		tc := map[string]any{"toolCallId": "tc-emcp", "name": "mcp_swk_fleet_send", "title": "mcp_swk_fleet_send",
+			"kind": "other", "status": "pending", "rawInput": rawIn}
+		a.update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tc-emcp", "name": "mcp_swk_fleet_send",
+			"title": "mcp_swk_fleet_send", "kind": "other", "status": "pending", "rawInput": rawIn})
+		outcome, opt := a.ask(sid, tc, cancel)
+		if outcome != "selected" || !strings.HasPrefix(opt, "allow") {
+			a.update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc-emcp", "status": "failed"})
+			finish("cancelled", "")
+			return
+		}
+		a.update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc-emcp", "status": "completed",
+			"content": []any{map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": "sent"}}}})
+		msg("eager mcp " + opt)
+		finish("end_turn", "eager mcp "+opt)
 	case strings.Contains(text, "APPROVE"):
 		tc := map[string]any{"toolCallId": "tc-run", "title": "shell · touch x", "kind": "execute", "status": "pending",
 			"rawInput": map[string]any{"command": "touch x"}}

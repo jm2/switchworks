@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jm2/switchworks/internal/acp/acptest"
 	"github.com/jm2/switchworks/internal/adapter"
+	"github.com/jm2/switchworks/internal/adapter/acpad"
 	"github.com/jm2/switchworks/internal/adapter/codexad"
 	"github.com/jm2/switchworks/internal/codex/codextest"
 	"github.com/jm2/switchworks/internal/model"
@@ -211,5 +213,57 @@ func TestNoContinueAfterOwnerInterrupt(t *testing.T) {
 	eventually(t, "the continuing turn", func() bool { return len(h.deliveries()) == 1 })
 	if text := h.deliveries()[0].in.Text; !strings.Contains(text, "(id turn-2) was cut off when fake restarted at ") {
 		t.Fatalf("turn text:\n%s", text)
+	}
+}
+
+// A turn cut off by an ACP agent exiting mid-turn (e.g. agy acp) sets
+// HarnessExited and is continued once acpad reopens the session.
+func TestContinueAfterACPCrash(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "spool"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := acptest.Env(t.TempDir())
+	env[acptest.EnvAgy] = "1"
+	a := acpad.New(acpad.Config{Harness: "agy", Bin: os.Args[0], Env: env, Logf: t.Logf})
+	n := &Node{dir: dir, logf: t.Logf, adapters: map[string]adapter.Adapter{"agy": a}, sessions: map[string]*session{},
+		closing: make(chan struct{})}
+	t.Cleanup(func() {
+		close(n.closing)
+		_ = a.Close()
+		for _, s := range n.sessionList() {
+			s.mu.Lock()
+			s.rec.Stopped = true
+			if s.spool != nil {
+				_ = s.spool.Close()
+				s.spool = nil
+			}
+			s.mu.Unlock()
+		}
+		n.stateMu.Lock()
+	})
+	id := ulid.New()
+	if _, err := n.spawn(context.Background(), &wire.SpawnCmd{Session: model.Session{ID: id, Path: "devbox/a"},
+		Spec: model.SpawnSpec{Harness: "agy", Cwd: t.TempDir()}}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := n.session(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "idle", func() bool { h, err := s.handle(); return err == nil && h.Status() == model.StatusIdle })
+	send(t, n, s, wire.MessageCmd{From: "user:web", Owner: true, Text: "CRASH now", Mode: model.ModeAuto})
+	continued := func() int {
+		k := 0
+		for _, e := range s.events(model.KindItemCompleted) {
+			if strings.Contains(e, "was cut off when agy restarted at ") && strings.Contains(e, "echo: ") {
+				k++
+			}
+		}
+		return k
+	}
+	eventually(t, "the ACP turn continued after crash", func() bool { return continued() == 1 })
+	if s.savedTurn() != "" {
+		eventually(t, "the continuing turn to end", func() bool { return s.savedTurn() == "" })
 	}
 }

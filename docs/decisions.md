@@ -289,3 +289,29 @@ place of the person Codex would ask), `never` and `on-failure` stay on
 accept-edits. `agy acp` already works through the ACP adapter, with real
 approval requests, but it has no `--settings`, so it cannot yet enforce
 reading only.
+
+**agy over ACP by default when offered (2026-12-27).** By agy 1.6.4,
+`agy acp` provides real approval prompts (`allow_once`/`reject_once`),
+per-session `mcpServers` without writing `.agents/mcp_config.json` or
+`settings.json` (and no longer persists client MCP servers into saved
+sessions since 1.5.26), `_meta.antigravity.eagerMcpServers` for eager tool
+schema loading, ACP image blocks, `session/resume`, `session/cancel`,
+live mode switching, `thought_level`, `--add-dir`, `--disable-telemetry`,
+and per-turn `_meta.antigravity.turnUsage` / `autoReview` metadata.
+`agyad` now probes `agy --help` / `agy acp --help` and delegates to `acpad`
+when `agy acp` is available (`protocol: "auto"`, with `"headless"` and
+`per_turn` kept as fallbacks). Sessions pass `_meta.antigravity.eagerMcpServers`
+for `swk` so fleet tools do not rely on lazy `read_file` schema discovery,
+and `workspace-write` sessions receive a per-session writable cache
+directory (`--add-dir`, `XDG_CACHE_HOME`, `CCACHE_DIR`) just like Codex.
+Because `agy acp` still lacks `--settings`, read-only ACP
+sessions lock to `default` mode, auto-reject write/edit/command/mutating
+permission requests in the adapter, and fail closed if `settings.json` is
+unreadable or pre-approves file writes (automatically switching to
+`--settings` once `agy acp --help` advertises it). `acpad` now classifies
+agy's lazy `call_mcp_tool` and eager `mcp_<server>_<tool>` calls, prefers
+`session/resume` over `session/load`, treats `Antigravity ACP Server`
+usage as per-turn, and sets `HarnessExited: true` on mid-turn crashes so
+`continue_interrupted` covers ACP agents too. Coordinator agent-spawn
+guards for `agy` remain unchanged because `--sandbox` still does not
+confine file edits.

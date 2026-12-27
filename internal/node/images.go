@@ -39,7 +39,7 @@ func (n *Node) scratchDir(id string) string { return filepath.Join(n.dir, "scrat
 func noImages(harnessName string) error {
 	why := "an ACP agent must advertise promptCapabilities.image"
 	if harnessName == "agy" {
-		why = "agy's headless input is text only"
+		why = "agy requires ACP mode with promptCapabilities.image (headless input is text only)"
 	}
 	return fmt.Errorf("%w: %s sessions cannot take images here (%s)", adapter.ErrNoImages, harnessName, why)
 }

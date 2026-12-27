@@ -42,15 +42,16 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	cwd := fs.String("cwd", ".", "working directory for the session")
 	modelName := fs.String("model", "", "model override")
 	provider := fs.String("provider", "", "model provider override (codex)")
-	approval := fs.String("approval", "on-request", "codex approval policy: never, on-request, untrusted")
+	approval := fs.String("approval", "on-request", "approval policy: never, on-request, untrusted")
 	sandbox := fs.String("sandbox", "workspace-write", "sandbox: read-only, workspace-write, danger-full-access (agy: danger-full-access adds --dangerously-skip-permissions)")
 	codexBin := fs.String("codex-bin", "", "codex binary (default: codex on PATH)")
 	codexHome := fs.String("codex-home", "", "CODEX_HOME for app-server (default: codex's own)")
 	codexPerms := fs.String("codex-permissions", "", "codex permission profile (config.toml [permissions.<id>]) for -sandbox workspace-write, sent instead of the sandbox mode")
-	nodeDir := fs.String("node-dir", paths.NodeDir(), "node directory: codex gets the codex settings of its node.json (bin, args, config, lean, permissions, home), as the node's sessions do; the -codex-* flags override them")
-	noNode := fs.Bool("no-node-config", false, "ignore node.json: run codex with its own settings")
+	nodeDir := fs.String("node-dir", paths.NodeDir(), "node directory: codex and agy get their settings from its node.json, as the node's sessions do; the -codex-* and -agy-* flags override them")
+	noNode := fs.Bool("no-node-config", false, "ignore node.json: run codex or agy with its own settings")
 	agyBin := fs.String("agy-bin", "", "agy binary (default: agy on PATH)")
-	agyPerTurn := fs.Bool("agy-per-turn", false, "agy: one process per turn instead of a long-lived stream-json process")
+	agyProtocol := fs.String("agy-protocol", "", "agy protocol: auto (default: acp when offered), acp, or headless")
+	agyPerTurn := fs.Bool("agy-per-turn", false, "agy: one process per turn instead of a long-lived session (headless mode only)")
 	gooseBin := fs.String("goose-bin", "", "goose binary (default: goose on PATH)")
 	acpBin := fs.String("acp-bin", "", "run -harness NAME as an ACP agent with this binary (e.g. -harness opencode -acp-bin opencode -acp-args acp)")
 	acpArgs := fs.String("acp-args", "acp", "space-separated arguments for -acp-bin")
@@ -96,7 +97,7 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	if *logs {
 		harnessStderr = render.Safe(rawStderr)
 	}
-	opts := harness.Options{AgyBin: *agyBin, Agy: agyad.Options{PerTurn: *agyPerTurn}, Stderr: harnessStderr,
+	opts := harness.Options{Stderr: harnessStderr,
 		Logf: func(f string, a ...any) {
 			if *verbose {
 				fmt.Fprintf(stderr, "swk: "+f+"\n", a...)
@@ -107,6 +108,21 @@ func Main(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
+	}
+	if *h == agyad.Harness && !*noNode {
+		if err := nodeAgyOptions(*nodeDir, &opts, stderr); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+	}
+	if *agyBin != "" {
+		opts.AgyBin = *agyBin
+	}
+	if *agyProtocol != "" {
+		opts.Agy.Protocol = *agyProtocol
+	}
+	if *agyPerTurn {
+		opts.Agy.PerTurn = true
 	}
 	if *codexBin != "" {
 		opts.CodexBin = *codexBin
@@ -214,6 +230,25 @@ func nodeCodexOptions(dir string, opts *harness.Options, stderr io.Writer) error
 		return fmt.Errorf("%s: %w (pass -no-node-config to run without it)", file, err)
 	}
 	fmt.Fprintf(stderr, "swk: codex settings from %s, as the node's sessions get them (-no-node-config to ignore)\n", file)
+	return nil
+}
+
+// nodeAgyOptions gives opts the agy settings of dir's node.json, as the
+// node builds them for its sessions.
+func nodeAgyOptions(dir string, opts *harness.Options, stderr io.Writer) error {
+	file := filepath.Join(dir, "node.json")
+	cfg, err := node.LoadConfig(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		fmt.Fprintf(stderr, "swk: no %s: agy runs with its own settings, not a node's\n", file)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%s: %w (pass -no-node-config to run without it)", file, err)
+	}
+	if err := node.AgyOptions(cfg, opts); err != nil {
+		return fmt.Errorf("%s: %w (pass -no-node-config to run without it)", file, err)
+	}
+	fmt.Fprintf(stderr, "swk: agy settings from %s, as the node's sessions get them (-no-node-config to ignore)\n", file)
 	return nil
 }
 

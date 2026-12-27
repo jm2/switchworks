@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Antigravity `agy` over ACP (`agy acp`)** — When the installed `agy` binary advertises the
+  `acp` subcommand (`agy 1.6+`), Switchworks now drives it over JSON-RPC ACP by default
+  (`agy.protocol: "auto"`, with `"acp"` to require it and `"headless"` or `per_turn: true` to keep
+  the `stream-json` fallback). Over ACP, `agy` sessions gain real approval prompts (including Auto
+  mode's `autoReview` reason), per-session fleet MCP tools with eager tool schema loading
+  (`_meta.antigravity.eagerMcpServers`) and no `.agents/mcp_config.json` or `settings.json` edits,
+  image attachments (`Caps.Images` and `swk dev vision-probe --harness agy`), live approval policy
+  switching on writable sandboxed sessions (`swk policy`), `session/cancel` interrupts without
+  restarting the process, `session/resume` across node restarts, per-session writable cache
+  directories (`--add-dir`, `XDG_CACHE_HOME`, `CCACHE_DIR`) on `workspace-write` sessions,
+  per-turn and streamed `turnUsage` token accounting, and actionable hints on authentication or
+  cleaned-conversation errors. New `node.json` `agy` options: `protocol`, `thought_level`,
+  `telemetry` (off by default via `--disable-telemetry`), `auto_compact_tokens`, and `session_env`.
+  Because `agy acp` 1.6.4 still lacks `--settings`, `read-only` ACP sessions stay locked to
+  `default` mode with an adapter permission gate and a fail-closed `settings.json` preflight
+  (automatically using `--settings` once upstream adds it). Because `agy --sandbox` still confines
+  only commands and not file edits, coordinator agent-spawn guards for `agy` remain unchanged.
+- **`swk dev vision-probe` reads `node.json`** — `codex` and `agy` now load their `node.json`
+  settings from `--node-dir` (bypassed with `--no-node-config`), matching `swk dev run`.
+
+### Changed
+
+- **ACP session resume and crash continuation** — ACP adapters now prefer `session/resume` over
+  `session/load` when an agent supports both (avoiding replaying history Switchworks already
+  stores), and mark mid-turn process exits with `HarnessExited: true` so `continue_interrupted`
+  resumes ACP turns after an agent crash just like Codex.
+
 ### Fixed
 
 - **`max_hops` could count short** — A turn that called a fleet tool at once, before the node had

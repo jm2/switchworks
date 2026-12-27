@@ -2,19 +2,21 @@
 
 // Package agyad adapts the Antigravity CLI (`agy`) to the adapter interface.
 //
-// EXPERIMENTAL: built from agy's documented headless mode
-// (https://antigravity.google/docs/cli/headless) and tested against a fake
-// that emits exactly the documented events; run against agy 1.4.0 and
-// 1.5.20.
-//
-// By default each session runs one long-lived
+// EXPERIMENTAL: by default (`Options.Protocol` "" or "auto"), when the agy
+// binary advertises the `acp` subcommand (agy 1.6+), sessions run over
+// `agy acp` through acpad (real approval relay, per-session MCP fleet tools,
+// ACP image blocks, session/resume, session/cancel, live mode switching, and
+// a read-only permission gate + settings.json preflight). For older agy
+// binaries, `Options.Protocol == "headless"`, or `Options.PerTurn`, it falls
+// back to agy's documented headless mode
+// (https://antigravity.google/docs/cli/headless):
 //
 //	agy --output-format stream-json --input-format stream-json [--conversation ID]
 //
-// process. Prompts are written to its stdin as {"event":"user",...} lines;
-// every turn ends with its own "result" event. With Options.PerTurn, each
-// turn runs its own process (prompt on stdin, stdin then closed), which is
-// slower but uses only the older single-shot mode.
+// Prompts are written to its stdin as {"event":"user",...} lines; every turn
+// ends with its own "result" event. With Options.PerTurn, each turn runs its
+// own process (prompt on stdin, stdin then closed), which is slower but uses
+// only the older single-shot mode.
 //
 // stream-json output is NDJSON whose "event" field is init, step_update or
 // result, with the payload under the key of the same name. step_update
@@ -77,6 +79,7 @@ import (
 	"time"
 
 	"github.com/jm2/switchworks/internal/adapter"
+	"github.com/jm2/switchworks/internal/adapter/acpad"
 	"github.com/jm2/switchworks/internal/jsonrpc"
 	"github.com/jm2/switchworks/internal/model"
 	"github.com/jm2/switchworks/internal/proc"
@@ -88,20 +91,37 @@ const Harness = "agy"
 
 // Options adjust agy behavior (node.json "agy" section).
 type Options struct {
+	// Protocol chooses how Switchworks drives agy: "" or "auto" uses
+	// `agy acp` when the binary supports it (and PerTurn is false),
+	// falling back to headless stream-json for older binaries; "acp"
+	// requires `agy acp`; "headless" forces headless stream-json.
+	Protocol string `json:"protocol,omitempty"`
 	// PerTurn runs one agy process per turn instead of one long-lived
-	// --input-format stream-json process per session.
+	// --input-format stream-json process per session (headless mode only).
 	PerTurn bool `json:"per_turn,omitempty"`
-	// FleetTools gives agy sessions the fleet tools through the
-	// workspace's .agents/mcp_config.json (see the package comment).
+	// FleetTools gives headless agy sessions the fleet tools through the
+	// workspace's .agents/mcp_config.json (see the package comment). In
+	// ACP mode fleet tools are passed per session over ACP automatically.
 	FleetTools bool `json:"fleet_tools,omitempty"`
 	// SettingsPath overrides ~/.gemini/antigravity-cli/settings.json, where
-	// the fleet tools' allow rule is added.
+	// headless fleet tools add their allow rule and read-only checks read
+	// existing permission rules.
 	SettingsPath string `json:"settings_path,omitempty"`
 	// SlashCommands lets agy treat a message that starts with "/" as one of
-	// its slash commands or skills. Off by default: messages come from the
-	// fleet as well as from people, and a command agy answers itself (such
-	// as /usage) ends a headless session.
+	// its slash commands or skills. Off by default where agy offers
+	// --disable-slash-commands: messages come from the fleet as well as
+	// from people, and a command agy answers itself (such as /usage) ends
+	// a headless session.
 	SlashCommands bool `json:"slash_commands,omitempty"`
+	// ThoughtLevel sets agy acp's thought_level config option (None, Low,
+	// Medium, High, Extra, Max) when non-empty.
+	ThoughtLevel string `json:"thought_level,omitempty"`
+	// Telemetry keeps agy acp telemetry enabled (off by default when
+	// agy acp offers --disable-telemetry).
+	Telemetry bool `json:"telemetry,omitempty"`
+	// AutoCompactTokens, when positive, sets AGY_CLI_AUTO_COMPACT_OVERRIDE
+	// for agy acp sessions (1.5.32+).
+	AutoCompactTokens int `json:"auto_compact_tokens,omitempty"`
 }
 
 // Config configures the adapter.
@@ -120,6 +140,7 @@ type Adapter struct {
 	cfg Config
 	mu  sync.Mutex
 	hs  map[*handle]bool
+	acp *acpad.Adapter
 
 	// fleetMu serializes fleet tool setup and cleanup; owners maps a
 	// workspace's swk entry to what this adapter added and the sessions
@@ -134,13 +155,18 @@ type Adapter struct {
 	probed  *probe
 }
 
-// probe is what agy's --help said, for one binary.
+// probe is what agy's --help (and `agy acp --help`) said, for one binary.
 type probe struct {
-	path     string
-	size     int64
-	modTime  time.Time
-	settings bool // --settings (agy 1.5)
-	noSlash  bool // --disable-slash-commands
+	path                string
+	size                int64
+	modTime             time.Time
+	settings            bool // --settings (agy 1.5 headless)
+	noSlash             bool // --disable-slash-commands (headless)
+	acp                 bool // `agy acp` subcommand
+	acpAddDir           bool // `agy acp --add-dir`
+	acpDisableTelemetry bool // `agy acp --disable-telemetry`
+	acpSettings         bool // `agy acp --settings`
+	acpNoSlash          bool // `agy acp --disable-slash-commands`
 }
 
 // fleetOwner is a workspace entry this adapter added, and the number of
@@ -175,16 +201,34 @@ func New(cfg Config) *Adapter {
 
 func (a *Adapter) Name() string { return Harness }
 
-// Start creates a session. agy assigns the conversation id on the first turn.
+// Start creates a session. Over ACP the session id is known immediately;
+// headless agy assigns the conversation id on the first turn.
 func (a *Adapter) Start(ctx context.Context, spec adapter.StartSpec, sink adapter.Sink) (adapter.Handle, error) {
+	acpMode, err := a.useACP(a.baseEnv(spec))
+	if err != nil {
+		return nil, err
+	}
+	if acpMode {
+		h, err := a.acpAdapter().Start(ctx, spec, sink)
+		return h, wrapACPError(err)
+	}
 	return a.open(spec, sink, "")
 }
 
-// Resume reattaches to a conversation by id. The process starts with the
-// next turn.
+// Resume reattaches to a conversation by id. Over ACP the process opens
+// immediately with session/resume (or session/load); headless agy starts
+// its process on the next turn.
 func (a *Adapter) Resume(ctx context.Context, ref model.NativeRef, spec adapter.StartSpec, sink adapter.Sink) (adapter.Handle, error) {
 	if ref.Harness != "" && ref.Harness != Harness {
 		return nil, fmt.Errorf("agy adapter cannot resume %s session", ref.Harness)
+	}
+	acpMode, err := a.useACP(a.baseEnv(spec))
+	if err != nil {
+		return nil, err
+	}
+	if acpMode {
+		h, err := a.acpAdapter().Resume(ctx, ref, spec, sink)
+		return h, wrapACPError(err)
 	}
 	return a.open(spec, sink, ref.ID)
 }
@@ -253,9 +297,13 @@ func (a *Adapter) Close() error {
 	for h := range a.hs {
 		hs = append(hs, h)
 	}
+	acpAd := a.acp
 	a.mu.Unlock()
 	for _, h := range hs {
 		h.shutdown(false)
+	}
+	if acpAd != nil {
+		_ = acpAd.Close()
 	}
 	return nil
 }
@@ -394,25 +442,12 @@ func (h *handle) readOnlySettings() (string, error) {
 	if !f.settings {
 		return "", nil
 	}
-	if hasArg(h.a.cfg.ExtraArgs, "--settings") {
-		return "", errors.New("agy: node.json agy.args has --settings, but a read-only agy session needs its own (or set --mode there)")
-	}
-	path := settingsPath(h.a.cfg)
-	_, perms, _, err := readSettings(path)
-	if err != nil {
-		return "", fmt.Errorf("agy: %s: %w", path, err)
-	}
-	deny, isList := perms["deny"].([]any)
-	if !isList && perms["deny"] != nil {
-		return "", fmt.Errorf("agy: %s: permissions.deny is not a list", path)
-	}
-	perms["deny"] = append(deny, "write_file(*)")
-	b, err := json.Marshal(map[string]any{"agentMode": "", "permissions": perms})
-	return string(b), err
+	return h.a.buildReadOnlySettings()
 }
 
-// flags reports which of the flags this adapter cares about agy has, going
-// by its --help. The answer is kept until the binary changes.
+// flags reports which of the flags and subcommands this adapter cares about
+// agy has, going by its --help (and `agy acp --help` when offered). The
+// answer is kept until the binary changes.
 func (a *Adapter) flags(env map[string]string) (probe, error) {
 	path, err := proc.LookPath(a.cfg.Bin)
 	if err != nil {
@@ -439,10 +474,27 @@ func (a *Adapter) flags(env map[string]string) (probe, error) {
 		}
 		return probe{}, err
 	}
-	a.probed = &probe{path: path, size: fi.Size(), modTime: fi.ModTime(),
+	p := probe{
+		path:     path,
+		size:     fi.Size(),
+		modTime:  fi.ModTime(),
 		settings: bytes.Contains(out, []byte("--settings")),
-		noSlash:  bytes.Contains(out, []byte("--disable-slash-commands"))}
-	return *a.probed, nil
+		noSlash:  bytes.Contains(out, []byte("--disable-slash-commands")),
+	}
+	if hasSubcommand(out, "acp") {
+		acpCmd := exec.CommandContext(ctx, path, "acp", "--help")
+		acpCmd.Env = proc.Environ(env)
+		if acpOut, _ := acpCmd.CombinedOutput(); len(acpOut) > 0 &&
+			(bytes.Contains(acpOut, []byte("--stdio")) || bytes.Contains(acpOut, []byte("--sandbox")) || bytes.Contains(acpOut, []byte("Usage"))) {
+			p.acp = true
+			p.acpAddDir = bytes.Contains(acpOut, []byte("--add-dir"))
+			p.acpDisableTelemetry = bytes.Contains(acpOut, []byte("--disable-telemetry"))
+			p.acpSettings = bytes.Contains(acpOut, []byte("--settings"))
+			p.acpNoSlash = bytes.Contains(acpOut, []byte("--disable-slash-commands"))
+		}
+	}
+	a.probed = &p
+	return p, nil
 }
 
 // skipsPermissions reports whether the session runs agy with

@@ -395,11 +395,12 @@ func (s *Server) imagesRefusal(host, harness string, sess *model.Session) error 
 		list = h.Images
 	}
 	switch {
-	case harness == "agy":
-		return errors.New("agy sessions cannot take images (agy's headless input is text only)")
 	case !contains(list, harness):
 		return fmt.Errorf("%s on %s cannot take images (its node does not offer images for it; an older swk node never does)", harness, host)
 	case sess != nil && sess.NativeRef != nil && !sess.Caps.Images:
+		if harness == "agy" {
+			return fmt.Errorf("%s cannot take images (agy is running without ACP image support; headless input is text only)", sess.Path)
+		}
 		return fmt.Errorf("%s cannot take images: its agent does not advertise image prompts (ACP promptCapabilities.image)", sess.Path)
 	}
 	return nil

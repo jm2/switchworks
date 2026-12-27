@@ -121,6 +121,28 @@ func TestCodexEnvFromConfig(t *testing.T) {
 	}
 }
 
+func TestAgyEnvFromConfig(t *testing.T) {
+	t.Setenv("PATH", "/usr/bin")
+	dir := t.TempDir()
+	c := nodeConfig(t, `{"agy": {"protocol": "acp", "session_env": {"set": {"HTTP_PROXY": "http://127.0.0.1:8080"}, "path_prepend": [`+jsonString(dir)+`]}}}`)
+	env, err := agyEnv(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pathKey := "PATH"
+	if runtime.GOOS == "windows" {
+		pathKey = "Path"
+		for k := range env {
+			if strings.EqualFold(k, "PATH") {
+				pathKey = k
+			}
+		}
+	}
+	if env["HTTP_PROXY"] != "http://127.0.0.1:8080" || !strings.HasPrefix(env[pathKey], dir+string(filepath.ListSeparator)) {
+		t.Fatalf("env %v", env)
+	}
+}
+
 func jsonString(s string) string {
 	return `"` + strings.ReplaceAll(s, `\`, `\\`) + `"`
 }

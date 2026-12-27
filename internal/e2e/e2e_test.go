@@ -37,6 +37,10 @@ func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == "mcp" {
 		os.Exit(mcp.Main(os.Stdin, os.Stdout, os.Stderr))
 	}
+	if os.Getenv("SWK_FAKE_AGY_E2E") == "1" {
+		fakeAgyE2E()
+		os.Exit(0)
+	}
 	os.Exit(m.Run())
 }
 

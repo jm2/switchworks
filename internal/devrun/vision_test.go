@@ -20,12 +20,30 @@ import (
 
 	"github.com/jm2/switchworks/internal/acp/acptest"
 	"github.com/jm2/switchworks/internal/adapter"
+	"github.com/jm2/switchworks/internal/adapter/agyad"
 	"github.com/jm2/switchworks/internal/attach"
 	"github.com/jm2/switchworks/internal/codex/codextest"
 	"github.com/jm2/switchworks/internal/harness"
 )
 
 func TestMain(m *testing.M) {
+	if os.Getenv("SWK_FAKE_AGY_VISION") == "1" {
+		args := os.Args[1:]
+		if len(args) == 1 && args[0] == "--help" {
+			_, _ = io.WriteString(os.Stderr, "Usage of agy:\n\nCommands:\n  acp  Start an ACP server\n")
+			os.Exit(2)
+		}
+		if len(args) >= 2 && args[0] == "acp" && args[1] == "--help" {
+			_, _ = io.WriteString(os.Stderr, "Usage of agy acp:\n  --stdio\n  --sandbox\n  --disable-telemetry\n")
+			os.Exit(0)
+		}
+		if len(args) >= 1 && args[0] == "acp" {
+			_ = os.Setenv(acptest.EnvAgy, "1")
+			acptest.Run(os.Stdin, os.Stdout, os.Getenv("SWK_FAKE_ACP_STATE"))
+			os.Exit(0)
+		}
+		os.Exit(1)
+	}
 	if codextest.MaybeRun() || acptest.MaybeRun() {
 		return
 	}
@@ -120,6 +138,79 @@ func TestProbeACPFake(t *testing.T) {
 	var out bytes.Buffer
 	if printProbe(&out, io.Discard, res, err) != 1 || !strings.HasPrefix(out.String(), "FAIL") {
 		t.Fatalf("report %q", out.String())
+	}
+}
+
+// The probe through agy over ACP (with read-only sandbox) passes, while
+// headless agy refuses the image with ErrNoImages.
+func TestProbeAgyFake(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	settings := filepath.Join(t.TempDir(), "settings.json")
+	opts := harness.Options{
+		AgyBin: os.Args[0],
+		AgyEnv: map[string]string{"SWK_FAKE_AGY_VISION": "1", "SWK_FAKE_ACP_STATE": t.TempDir()},
+		Agy:    agyad.Options{SettingsPath: settings},
+		Logf:   t.Logf,
+	}
+	res, err := Probe(ctx, opts, "agy", probeSpec(t), t.Logf)
+	if err != nil || !res.Pass {
+		t.Fatalf("agy acp probe: %+v %v", res, err)
+	}
+
+	opts.Agy.Protocol = "headless"
+	res, err = Probe(ctx, opts, "agy", probeSpec(t), t.Logf)
+	if !errors.Is(err, adapter.ErrNoImages) || res.Pass {
+		t.Fatalf("agy headless probe: %+v %v", res, err)
+	}
+}
+
+// VisionMain reads agy settings (including binary, session_env, settings_path,
+// and protocol) from -node-dir/node.json and skips it under -no-node-config.
+func TestVisionMainNodeConfig(t *testing.T) {
+	nodeDir := t.TempDir()
+	state := t.TempDir()
+	settings := filepath.Join(t.TempDir(), "settings.json")
+	cfg := map[string]any{
+		"agy": map[string]any{
+			"bin":           os.Args[0],
+			"settings_path": settings,
+			"session_env": map[string]any{
+				"set": map[string]string{
+					"SWK_FAKE_AGY_VISION": "1",
+					"SWK_FAKE_ACP_STATE":  state,
+				},
+			},
+		},
+	}
+	b, _ := json.Marshal(cfg)
+	if err := os.WriteFile(filepath.Join(nodeDir, "node.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	code := VisionMain([]string{"-harness", "agy", "-node-dir", nodeDir}, &out, &errBuf)
+	if code != 0 || !strings.HasPrefix(out.String(), "PASS") {
+		t.Fatalf("VisionMain with node.json: code=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+
+	// -agy-protocol headless overrides node.json and fails with ErrNoImages.
+	out.Reset()
+	errBuf.Reset()
+	code = VisionMain([]string{"-harness", "agy", "-node-dir", nodeDir, "-agy-protocol", "headless"}, &out, &errBuf)
+	if code != 1 || !strings.HasPrefix(out.String(), "FAIL") {
+		t.Fatalf("VisionMain headless override: code=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+
+	// -no-node-config ignores node.json (even if invalid JSON is present).
+	if err := os.WriteFile(filepath.Join(nodeDir, "node.json"), []byte("{bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = VisionMain([]string{"-harness", "agy", "-node-dir", nodeDir, "-no-node-config", "-agy-bin", "/nonexistent/agy"}, &out, &errBuf)
+	if code != 1 || strings.Contains(errBuf.String(), "node.json") {
+		t.Fatalf("VisionMain -no-node-config should not read node.json: code=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
 	}
 }
 

@@ -28,6 +28,12 @@ type toolState struct {
 
 	// Goose names the tool and its extension in _meta.
 	metaTool, metaExt string
+	// Antigravity attaches autoReview details in _meta on permission prompts.
+	reviewReason string
+	// fleetServer is the session's configured fleet MCP server name, used to
+	// split single-underscore eager MCP tool names (mcp_<server>_<tool>)
+	// even when the server name contains underscores.
+	fleetServer string
 
 	started, completed, unfinished bool
 }
@@ -70,7 +76,7 @@ func (t *toolState) merge(f acp.ToolCallFields, content []acp.ToolCallContent) {
 }
 
 // mergeMeta reads agent-specific metadata: goose's tool and extension names
-// and its streamed command output.
+// and streamed command output, and Antigravity's autoReview details.
 func (t *toolState) mergeMeta(meta json.RawMessage) {
 	if len(meta) == 0 {
 		return
@@ -82,6 +88,18 @@ func (t *toolState) mergeMeta(meta json.RawMessage) {
 				ExtensionName string `json:"extensionName"`
 			} `json:"toolCall"`
 		} `json:"goose"`
+		Antigravity struct {
+			AutoReview *struct {
+				Decision    string `json:"decision"`
+				Mode        string `json:"mode"`
+				Reason      string `json:"reason"`
+				Explanation string `json:"explanation"`
+				Message     string `json:"message"`
+				Trigger     *struct {
+					Type string `json:"type"`
+				} `json:"trigger"`
+			} `json:"autoReview"`
+		} `json:"antigravity"`
 		ToolNotification struct {
 			Type   string `json:"type"`
 			Params struct {
@@ -97,6 +115,15 @@ func (t *toolState) mergeMeta(meta json.RawMessage) {
 	if n := m.Goose.ToolCall.ToolName; n != "" {
 		t.metaTool, t.metaExt = n, m.Goose.ToolCall.ExtensionName
 	}
+	if ar := m.Antigravity.AutoReview; ar != nil {
+		reason := firstNonEmpty(ar.Reason, ar.Explanation, ar.Message)
+		if reason == "" && ar.Decision == "ask" && ar.Trigger != nil && ar.Trigger.Type != "" {
+			reason = "auto review (" + ar.Trigger.Type + ")"
+		}
+		if reason != "" {
+			t.reviewReason = printable(reason)
+		}
+	}
 	if m.ToolNotification.Type == "live_output" {
 		for _, c := range m.ToolNotification.Params.Chunks {
 			if t.liveOutput.Len() < 64<<10 {
@@ -104,6 +131,15 @@ func (t *toolState) mergeMeta(meta json.RawMessage) {
 			}
 		}
 	}
+}
+
+func firstNonEmpty(vs ...string) string {
+	for _, v := range vs {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func (t *toolState) terminal() bool {
@@ -122,10 +158,16 @@ type classified struct {
 	itemType     string // commandExecution | fileChange | mcpToolCall | toolCall
 	command      string
 	server, tool string
+	mcpArgs      json.RawMessage
 	paths        []string
 }
 
 var shellNames = []string{"shell", "bash", "terminal", "exec", "run_command", "execute_command", "run_shell_command"}
+
+var editNames = []string{
+	"write_file", "write_to_file", "edit_file", "replace_file_content",
+	"multi_replace_file_content", "apply_patch", "delete_file", "remove_file",
+}
 
 func inputString(raw json.RawMessage, keys ...string) string {
 	var m map[string]any
@@ -149,6 +191,42 @@ func inputString(raw json.RawMessage, keys ...string) string {
 	return ""
 }
 
+// callMCPTool extracts server, tool and arguments from Antigravity's lazy
+// MCP wrapper (`call_mcp_tool`).
+func callMCPTool(raw json.RawMessage) (server, tool string, args json.RawMessage) {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil {
+		return "", "", nil
+	}
+	str := func(keys ...string) string {
+		for _, k := range keys {
+			if v, ok := m[k]; ok {
+				var s string
+				if json.Unmarshal(v, &s) == nil && s != "" {
+					return s
+				}
+			}
+		}
+		return ""
+	}
+	server = str("ServerName", "serverName", "server_name", "server")
+	tool = str("ToolName", "toolName", "tool_name", "tool")
+	for _, k := range []string{"Arguments", "arguments", "args"} {
+		v, ok := m[k]
+		if !ok || len(v) == 0 || string(v) == "null" {
+			continue
+		}
+		var s string
+		if json.Unmarshal(v, &s) == nil && json.Valid([]byte(s)) {
+			args = json.RawMessage(s)
+		} else {
+			args = v
+		}
+		break
+	}
+	return server, tool, args
+}
+
 func (t *toolState) classify() classified {
 	name := t.toolName()
 	low := strings.ToLower(name)
@@ -162,6 +240,28 @@ func (t *toolState) classify() classified {
 			server = t.metaExt
 		}
 		return classified{itemType: "mcpToolCall", server: server, tool: tool}
+	}
+
+	// Antigravity lazy MCP wrapper (1.5.26+): call_mcp_tool with
+	// ServerName/ToolName/Arguments in rawInput.
+	if low == "call_mcp_tool" || (name == "" && strings.EqualFold(strings.TrimSpace(t.title), "call_mcp_tool")) {
+		if server, tool, args := callMCPTool(t.rawInput); server != "" && tool != "" {
+			return classified{itemType: "mcpToolCall", server: server, tool: tool, mcpArgs: args}
+		}
+	}
+
+	// Antigravity eager MCP tools: single-underscore "mcp_<server>_<tool>".
+	if strings.HasPrefix(name, "mcp_") &&
+		t.kind != acp.KindExecute && t.kind != acp.KindEdit && t.kind != acp.KindDelete && t.kind != acp.KindMove {
+		rest := strings.TrimPrefix(name, "mcp_")
+		if t.fleetServer != "" && strings.HasPrefix(rest, t.fleetServer+"_") {
+			if tool := strings.TrimPrefix(rest, t.fleetServer+"_"); tool != "" {
+				return classified{itemType: "mcpToolCall", server: t.fleetServer, tool: tool}
+			}
+		}
+		if server, tool, ok := strings.Cut(rest, "_"); ok && server != "" && tool != "" {
+			return classified{itemType: "mcpToolCall", server: server, tool: tool}
+		}
 	}
 
 	cmd := inputString(t.rawInput, "command", "cmd", "commandLine", "CommandLine")
@@ -184,19 +284,41 @@ func (t *toolState) classify() classified {
 			diffs = append(diffs, c.Path)
 		}
 	}
-	if len(diffs) > 0 || t.kind == acp.KindEdit || t.kind == acp.KindDelete || t.kind == acp.KindMove {
+	isEdit := len(diffs) > 0 || t.kind == acp.KindEdit || t.kind == acp.KindDelete || t.kind == acp.KindMove
+	if !isEdit {
+		for _, e := range editNames {
+			if low == e {
+				isEdit = true
+				break
+			}
+		}
+	}
+	if isEdit {
 		paths := diffs
 		if len(paths) == 0 {
 			paths = append(paths, t.locations...)
 		}
 		if len(paths) == 0 {
-			if p := inputString(t.rawInput, "path", "file_path", "filePath", "file"); p != "" {
+			if p := inputString(t.rawInput, "path", "file_path", "filePath", "file", "TargetFile", "target_file", "AbsolutePath", "absolute_path"); p != "" {
 				paths = []string{p}
 			}
 		}
 		return classified{itemType: "fileChange", paths: paths}
 	}
 	return classified{itemType: "toolCall"}
+}
+
+func (t *toolState) info(cl classified) ToolInfo {
+	return ToolInfo{
+		ItemType: cl.itemType,
+		Kind:     t.kind,
+		Name:     t.toolName(),
+		Title:    t.title,
+		Server:   cl.server,
+		Tool:     cl.tool,
+		Command:  cl.command,
+		Paths:    append([]string(nil), cl.paths...),
+	}
 }
 
 // codexStatus maps ACP tool status onto the statuses the UI already shows.
@@ -274,7 +396,10 @@ func (t *toolState) item() model.Item {
 		}
 	case "mcpToolCall":
 		raw["server"], raw["tool"] = cl.server, cl.tool
-		args := t.rawInput
+		args := cl.mcpArgs
+		if len(args) == 0 {
+			args = t.rawInput
+		}
 		if len(args) == 0 {
 			args = json.RawMessage(`{}`)
 		}

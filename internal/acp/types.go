@@ -155,12 +155,14 @@ type McpServerStdio struct {
 type NewSessionRequest struct {
 	Cwd        string           `json:"cwd"`
 	McpServers []McpServerStdio `json:"mcpServers"`
+	Meta       json.RawMessage  `json:"_meta,omitempty"`
 }
 
 type LoadSessionRequest struct {
 	SessionID  string           `json:"sessionId"`
 	Cwd        string           `json:"cwd"`
 	McpServers []McpServerStdio `json:"mcpServers"`
+	Meta       json.RawMessage  `json:"_meta,omitempty"`
 }
 
 type SessionMode struct {
@@ -314,8 +316,9 @@ type Usage struct {
 }
 
 type PromptResponse struct {
-	StopReason string `json:"stopReason"`
-	Usage      *Usage `json:"usage,omitempty"`
+	StopReason string          `json:"stopReason"`
+	Usage      *Usage          `json:"usage,omitempty"`
+	Meta       json.RawMessage `json:"_meta,omitempty"`
 }
 
 type CancelNotification struct {
@@ -517,6 +520,7 @@ type PermissionOption struct {
 type ToolCallUpdate struct {
 	ToolCallFields
 	Content json.RawMessage `json:"content,omitempty"`
+	Meta    json.RawMessage `json:"_meta,omitempty"`
 }
 
 // ToolContent decodes the embedded tool call's content list (nil if none).
@@ -533,6 +537,7 @@ type RequestPermissionRequest struct {
 	SessionID string             `json:"sessionId"`
 	ToolCall  ToolCallUpdate     `json:"toolCall"`
 	Options   []PermissionOption `json:"options"`
+	Meta      json.RawMessage    `json:"_meta,omitempty"`
 }
 
 // PermissionOutcome is "selected" (with OptionID) or "cancelled".

@@ -79,3 +79,38 @@ func TestMainUsesNodeConfig(t *testing.T) {
 		t.Fatalf("out %q err %q", out.String(), errb.String())
 	}
 }
+
+func TestNodeAgyOptions(t *testing.T) {
+	dir := t.TempDir()
+	pathDir := t.TempDir()
+	b, err := json.Marshal(map[string]any{
+		"host": "devbox",
+		"agy": map[string]any{
+			"bin":                 "/opt/agy",
+			"args":                []string{"--add-dir", "/tmp"},
+			"protocol":            "acp",
+			"thought_level":       "High",
+			"auto_compact_tokens": 90000,
+			"session_env":         map[string]any{"set": map[string]string{"FOO": "bar"}, "path_prepend": []string{pathDir}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "node.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var errb bytes.Buffer
+	var opts harness.Options
+	if err := nodeAgyOptions(dir, &opts, &errb); err != nil {
+		t.Fatal(err)
+	}
+	if opts.AgyBin != "/opt/agy" || strings.Join(opts.AgyArgs, " ") != "--add-dir /tmp" ||
+		opts.Agy.Protocol != "acp" || opts.Agy.ThoughtLevel != "High" || opts.Agy.AutoCompactTokens != 90000 ||
+		opts.AgyEnv["FOO"] != "bar" {
+		t.Fatalf("options: %+v", opts)
+	}
+	if !strings.Contains(errb.String(), "agy settings from "+filepath.Join(dir, "node.json")) {
+		t.Fatalf("not said: %q", errb.String())
+	}
+}

@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jm2/switchworks/internal/acp/acptest"
 	"github.com/jm2/switchworks/internal/adapter"
 	"github.com/jm2/switchworks/internal/model"
 )
@@ -37,21 +38,59 @@ func TestMain(m *testing.M) {
 }
 
 type invocation struct {
-	Argv  []string `json:"argv"`
-	Token string   `json:"token"`
+	Argv          []string `json:"argv"`
+	Token         string   `json:"token"`
+	NoAutoUpdate  string   `json:"no_auto_update,omitempty"`
+	AutoCompact   string   `json:"auto_compact,omitempty"`
+	SessionEnvVar string   `json:"session_env_var,omitempty"`
+	XDGCacheHome  string   `json:"xdg_cache_home,omitempty"`
+	CCacheDir     string   `json:"ccache_dir,omitempty"`
 }
 
 func fakeAgy() {
 	args := os.Args[1:]
 	if len(args) == 1 && args[0] == "--help" {
 		// agy 1.5 lists --settings; SWK_FAKE_AGY_OLD plays an earlier one.
+		// SWK_FAKE_AGY_ACP plays agy 1.6.4 with the acp subcommand.
 		// Like Go's flag package, help goes to stderr with exit code 2.
 		fmt.Fprintln(os.Stderr, "Usage of agy:\n  --mode  Set the agent execution mode for this session (accept-edits, auto, plan)")
 		if os.Getenv("SWK_FAKE_AGY_OLD") == "" {
 			fmt.Fprintln(os.Stderr, "  --disable-slash-commands  Disable slash command and skill expansion in print mode")
 			fmt.Fprintln(os.Stderr, "  --settings  Settings for this session only, never saved")
 		}
+		if os.Getenv("SWK_FAKE_AGY_ACP") == "1" {
+			fmt.Fprintln(os.Stderr, "\nCommands:\n  acp  Start an ACP (Agent Client Protocol) server over stdio")
+		}
 		os.Exit(2)
+	}
+	if len(args) >= 2 && args[0] == "acp" && args[1] == "--help" && os.Getenv("SWK_FAKE_AGY_ACP") == "1" {
+		fmt.Fprintln(os.Stderr, "Usage of agy acp:\n  --stdio\n  --sandbox\n  --add-dir\n  --dangerously-skip-permissions\n  --disable-telemetry")
+		if os.Getenv("SWK_FAKE_AGY_ACP_SETTINGS") == "1" {
+			fmt.Fprintln(os.Stderr, "  --settings")
+		}
+		if os.Getenv("SWK_FAKE_AGY_ACP_NOSLASH") == "1" {
+			fmt.Fprintln(os.Stderr, "  --disable-slash-commands")
+		}
+		os.Exit(0)
+	}
+	if len(args) >= 1 && args[0] == "acp" && os.Getenv("SWK_FAKE_AGY_ACP") == "1" {
+		if p := os.Getenv("SWK_FAKE_AGY_LOG"); p != "" {
+			b, _ := json.Marshal(invocation{
+				Argv:          args,
+				Token:         os.Getenv("SWK_TOKEN"),
+				NoAutoUpdate:  os.Getenv("AGY_CLI_DISABLE_AUTO_UPDATE"),
+				AutoCompact:   os.Getenv("AGY_CLI_AUTO_COMPACT_OVERRIDE"),
+				SessionEnvVar: os.Getenv("SWK_TEST_ENV"),
+				XDGCacheHome:  os.Getenv("XDG_CACHE_HOME"),
+				CCacheDir:     os.Getenv("CCACHE_DIR"),
+			})
+			f, _ := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+			fmt.Fprintf(f, "%s\n", b)
+			f.Close()
+		}
+		_ = os.Setenv(acptest.EnvAgy, "1")
+		acptest.Run(os.Stdin, os.Stdout, os.Getenv("SWK_FAKE_ACP_STATE"))
+		os.Exit(0)
 	}
 	conv := fmt.Sprintf("conv-%d", os.Getpid())
 	stream := false

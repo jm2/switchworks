@@ -1019,3 +1019,148 @@ func TestSetApprovalPolicy(t *testing.T) {
 		t.Fatalf("turn %+v", tc)
 	}
 }
+
+// When an agent advertises both session/load and session/resume (like agy acp),
+// session/resume is preferred so history is not replayed and discarded.
+func TestResumePreferredOverLoad(t *testing.T) {
+	a, state := testAdapter(t, map[string]string{acptest.EnvBothLoadResume: "1"})
+	h, r := start(t, a, adapter.StartSpec{})
+	r.turn(t, h, "hello")
+	ref := h.Ref()
+	cwd := r.waitFor(t, "registered", kind(model.KindSessionRegistered)).Payload.(model.SessionRegistered).Cwd
+	_ = a.Close()
+
+	a2 := New(Config{Harness: "fake", Bin: os.Args[0], Env: mergeEnv(acptest.Env(state), acptest.EnvBothLoadResume), Logf: t.Logf})
+	t.Cleanup(func() { _ = a2.Close() })
+	r2 := newRec()
+	h2, err := a2.Resume(context.Background(), ref, adapter.StartSpec{Cwd: cwd}, r2.sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tc := r2.turn(t, h2, "again"); tc.Status != "completed" {
+		t.Fatalf("turn %+v", tc)
+	}
+	s, err := acptest.ReadSession(state, ref.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Resumes != 1 || s.Loads != 0 {
+		t.Fatalf("want Resumes=1 Loads=0, got Resumes=%d Loads=%d", s.Resumes, s.Loads)
+	}
+}
+
+// Mid-turn agent exit marks TurnCompleted.HarnessExited so the node's
+// continue_interrupted can pick up after reopen.
+func TestCrashSetsHarnessExited(t *testing.T) {
+	a, _ := testAdapter(t, nil)
+	h, r := start(t, a, adapter.StartSpec{})
+	tc := r.turn(t, h, "CRASH")
+	if tc.Status != "failed" || !tc.HarnessExited {
+		t.Fatalf("crash turn %+v, want failed with HarnessExited=true", tc)
+	}
+}
+
+// Antigravity ACP lazy (`call_mcp_tool`) and eager (`mcp_<server>_<tool>`)
+// fleet MCP calls classify as mcpToolCall and auto-approve without asking.
+func TestAgyMCPToolsAndAutoApprove(t *testing.T) {
+	a, _ := testAdapter(t, map[string]string{acptest.EnvAgy: "1"})
+	mcp := &adapter.MCPServer{Name: "swk", Command: os.Args[0], Args: []string{"mcp"}}
+	h, r := start(t, a, adapter.StartSpec{ApprovalPolicy: "untrusted", MCP: mcp})
+
+	if tc := r.turn(t, h, "LAZYMCP"); tc.Status != "completed" {
+		t.Fatalf("lazy mcp turn %+v", tc)
+	}
+	if tc := r.turn(t, h, "EAGERMCP"); tc.Status != "completed" {
+		t.Fatalf("eager mcp turn %+v", tc)
+	}
+	evs := r.all()
+	for _, e := range evs {
+		if e.Kind == model.KindApprovalRequested {
+			t.Fatalf("fleet tool asked for approval: %+v", e.Payload)
+		}
+	}
+	var got []struct {
+		Server    string          `json:"server"`
+		Tool      string          `json:"tool"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	for _, e := range evs {
+		if e.Kind == model.KindItemCompleted {
+			if it, ok := e.Payload.(model.Item); ok && it.ItemType == "mcpToolCall" {
+				var v struct {
+					Server    string          `json:"server"`
+					Tool      string          `json:"tool"`
+					Arguments json.RawMessage `json:"arguments"`
+				}
+				_ = json.Unmarshal(it.Raw, &v)
+				got = append(got, v)
+			}
+		}
+	}
+	if len(got) != 2 || got[0].Server != "swk" || got[0].Tool != "fleet_list" || !strings.Contains(string(got[0].Arguments), `"devbox"`) ||
+		got[1].Server != "swk" || got[1].Tool != "fleet_send" || !strings.Contains(string(got[1].Arguments), `"devbox/b"`) {
+		t.Fatalf("mcp items %+v", got)
+	}
+}
+
+// Antigravity autoReview metadata reaches ApprovalRequested.Reason and
+// TargetFile populates fileChange paths before diffs arrive.
+func TestAutoReviewAndTargetFile(t *testing.T) {
+	a, _ := testAdapter(t, map[string]string{acptest.EnvAgy: "1"})
+	h, r := start(t, a, adapter.StartSpec{ApprovalPolicy: "untrusted"})
+	ctx := context.Background()
+
+	if err := h.Deliver(ctx, adapter.Input{Text: "AUTOREVIEW"}, adapter.DeliverQueue); err != nil {
+		t.Fatal(err)
+	}
+	req := r.waitFor(t, "autoReview approval", kind(model.KindApprovalRequested)).Payload.(model.ApprovalRequested)
+	if req.Kind != "command" || req.Command != "rm /tmp/x" || req.Reason != "command touches outside workspace" {
+		t.Fatalf("autoReview request %+v", req)
+	}
+	if err := h.Resolve(ctx, req.ApprovalID, "decline"); err != nil {
+		t.Fatal(err)
+	}
+	r.waitTurns(t, 1)
+
+	if err := h.Deliver(ctx, adapter.Input{Text: "WRITEPERM"}, adapter.DeliverQueue); err != nil {
+		t.Fatal(err)
+	}
+	req2 := r.waitFor(t, "write approval", func(e adapter.Event) bool {
+		ar, ok := e.Payload.(model.ApprovalRequested)
+		return ok && ar.ApprovalID != req.ApprovalID
+	}).Payload.(model.ApprovalRequested)
+	if req2.Kind != "file_change" || req2.Reason != "/w/out.txt" {
+		t.Fatalf("write request %+v", req2)
+	}
+	if err := h.Resolve(ctx, req2.ApprovalID, "decline"); err != nil {
+		t.Fatal(err)
+	}
+	r.waitTurns(t, 2)
+}
+
+// Antigravity ACP Server reports per-turn PromptResponse usage (never
+// differenced across turns) and streams _meta.antigravity.turnUsage so
+// failed turns still report usage.
+func TestAntigravityPerTurnUsageAndTurnUsageFail(t *testing.T) {
+	c1, th1 := int64(200), int64(50)
+	c2, th2 := int64(800), int64(80)
+	evs := usageSeq(t, "Antigravity ACP Server 1.6.4",
+		acp.Usage{InputTokens: 1000, CachedReadTokens: &c1, OutputTokens: 100, ThoughtTokens: &th1, TotalTokens: 1150},
+		acp.Usage{InputTokens: 1500, CachedReadTokens: &c2, OutputTokens: 150, ThoughtTokens: &th2, TotalTokens: 1730},
+	)
+	if evs[1].Last.InputTokens != 1500 || evs[1].Last.TotalTokens != 1730 ||
+		evs[1].Total.InputTokens != 2500 || evs[1].Total.CachedInputTokens != 1000 || evs[1].Total.ReasoningTokens != 130 || evs[1].Total.TotalTokens != 2880 {
+		t.Fatalf("antigravity usage %+v", evs)
+	}
+
+	a, _ := testAdapter(t, map[string]string{acptest.EnvAgy: "1"})
+	h, r := start(t, a, adapter.StartSpec{ApprovalPolicy: "untrusted"})
+	if tc := r.turn(t, h, "TURNUSAGEFAIL"); tc.Status != "failed" {
+		t.Fatalf("turn %+v", tc)
+	}
+	us := usageEvents(r.all())
+	if len(us) != 1 || us[0].Last.InputTokens != 400 || us[0].Last.CachedInputTokens != 100 ||
+		us[0].Last.OutputTokens != 60 || us[0].Last.ReasoningTokens != 20 || us[0].Last.TotalTokens != 480 || us[0].ContextWindow != 1000000 {
+		t.Fatalf("failed turn usage %+v", us)
+	}
+}

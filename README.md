@@ -29,15 +29,15 @@ by the tools you already use, under your own sign-ins.
 | Codex sessions through `codex app-server` | ✅ |
 | Goose sessions through the Agent Client Protocol (`goose acp`) | ✅ |
 | Other ACP agents, configured by name | ⚠️ Experimental |
-| Antigravity `agy` sessions through its headless mode | ⚠️ Experimental; run against agy 1.4.0, needs allow rules or full access to run commands |
+| Antigravity `agy` sessions through ACP (`agy acp`) or headless fallback | ⚠️ Experimental; ACP default on agy 1.6+ (approvals, images, fleet tools, live policy); headless fallback for older agy |
 | One fleet view of every session on every host | ✅ |
 | Start, stop, interrupt and resume sessions on any host | ✅ Sessions resume after a node or coordinator restart |
-| Approval prompts relayed to the web UI and CLI | ✅ Codex, Goose and other ACP agents |
+| Approval prompts relayed to the web UI and CLI | ✅ Codex, Goose, agy (ACP) and other ACP agents |
 | Steer a running turn | ✅ Codex; other harnesses queue the message for the next turn |
-| Change a running session's approval policy (`swk policy`, the composer's Approvals menu) | ✅ Codex (from its next turn), Goose and ACP agents with session modes; not agy |
+| Change a running session's approval policy (`swk policy`, the composer's Approvals menu) | ✅ Codex (from its next turn), Goose, agy (ACP writable sessions) and ACP agents with session modes |
 | Agent-to-agent messaging across machines (`fleet_ask`, `fleet_send`, `fleet_spawn`, ...) | ✅ Rate limits, spawn depth, a daily token budget and an optional hop limit |
 | Questions from agents to you, with an inbox | ✅ |
-| Images in messages and prompts (screenshots between agents, from the CLI and web UI) | ✅ Codex and Goose (ACP agents that advertise image prompts); agy is text only |
+| Images in messages and prompts (screenshots between agents, from the CLI and web UI) | ✅ Codex, Goose and agy (over ACP, when image prompts are advertised); headless agy is text only |
 | Web UI for desktop and phone | ✅ Dark by default, with Light and Match-system themes |
 | Sign in on a phone with a one-time link | ✅ |
 | Live streaming of turns, diffs and token usage | ✅ |
@@ -77,8 +77,8 @@ by the tools you already use, under your own sign-ins.
 - A **node** runs on each workstation as your user, so sessions use your sign-ins,
   repositories and toolchains. Nodes dial the coordinator and open no inbound ports; a node that
   loses its connection keeps its sessions running and replays their events when it reconnects.
-- Each **harness** is driven over its own protocol: JSON-RPC on stdio for `codex app-server` and
-  ACP agents, and agy's `stream-json` output. `swk mcp` gives each session its fleet tools.
+- Each **harness** is driven over its own protocol: JSON-RPC on stdio for `codex app-server`,
+  `agy acp` and other ACP agents (with headless `stream-json` fallback for older `agy`). `swk mcp` gives each session its fleet tools.
 - Sessions are addressed as `host/name`, for example `devbox/api-server`.
 
 Design decisions are recorded in [`docs/decisions.md`](docs/decisions.md).
@@ -551,8 +551,9 @@ A bare session name works when it is unique across the fleet.
 `swk policy` (or the Approvals menu next to the delivery menu in the web UI's composer) changes
 a running session's approval policy: `untrusted` asks before anything not known to be safe,
 `on-request` lets the agent ask when it needs to, `never` never asks. Codex applies it from the
-next turn, Goose and ACP agents with session modes switch mode at once, and agy cannot change
-it while running. The session keeps the new policy when it resumes, and sessions it spawns
+next turn, Goose, `agy` over ACP (writable sandboxed sessions) and other ACP agents with session
+modes switch mode at once; headless `agy` and locked (`read-only` / `danger-full-access`) `agy`
+sessions cannot change it while running. The session keeps the new policy when it resumes, and sessions it spawns
 inherit it. Any `operate` credential can tighten a policy; loosening it needs the admin token or
 an owner token (or a browser one signed in), so an agent that reads a token on its host cannot
 lift its own approvals. The fleet tools have no such call.
@@ -597,9 +598,9 @@ Messages and first prompts can carry images (PNG, JPEG, WebP or GIF, up to
 `spawn`, the attach button or a paste in the web UI, and an `images` list of
 file paths in `fleet_send`, `fleet_ask` and `fleet_spawn`, so one agent can
 hand a screenshot to a reviewer on another host. Agents can attach only
-regular files inside their own working directory. Codex and Goose take
-images; whether the model actually sees them depends on the model and the
-provider endpoint, which `swk dev vision-probe` checks. See
+regular files inside their own working directory. Codex, Goose and `agy`
+(over ACP) take images; whether the model actually sees them depends on the
+model and the provider endpoint, which `swk dev vision-probe` checks. See
 [docs/messaging.md](docs/messaging.md#images).
 
 Messages can also carry text files (patches, logs, notes; up to 4 per
@@ -644,10 +645,11 @@ the node's `node.json` (in `~/.config/swk/node/` on Linux,
 - **Other ACP agents**: add them by name, for example
   `"acp": {"opencode": {"bin": "opencode", "args": ["acp"]}}`.
 - **agy** (experimental): `agy` on `PATH`, signed in once interactively.
-  Headless agy cannot ask for approval: the approval policy picks its
-  mode, and commands and fleet tools need allow rules in its settings
-  unless the session runs with approval `never` or sandbox
-  `danger-full-access`. See [docs/harnesses.md](docs/harnesses.md#agy-antigravity-cli).
+  With `agy 1.6+` (`agy acp`), Switchworks relays approval prompts,
+  attaches fleet tools per session without editing workspace files, and
+  supports images and live policy switching. Older `agy` versions (or
+  `agy.protocol: "headless"`) fall back to headless `stream-json` mode,
+  which cannot ask for approval. See [docs/harnesses.md](docs/harnesses.md#agy-antigravity-cli).
 
 [docs/harnesses.md](docs/harnesses.md) covers each one: approvals, models
 and providers, fleet tools, and what each supports.
@@ -659,9 +661,9 @@ and providers, fleet tools, and what each supports.
 and `codex.permissions`: a Codex permission profile for `workspace-write`
 sessions, which can give them the network while denying reads of your
 credentials (see [docs/harnesses.md](docs/harnesses.md#codex-network-without-exposing-credentials)),
-`codex.session_env`: variables and `PATH` directories for sessions' commands
-(see [docs/harnesses.md](docs/harnesses.md#codex-session-environment)),
-`session_cache`: where each Codex session's own cache directory goes
+`codex.session_env` and `agy.session_env`: variables and `PATH` directories
+for sessions' commands (see [docs/harnesses.md](docs/harnesses.md#codex-session-environment)),
+`session_cache`: where each Codex and `agy` ACP session's own cache directory goes
 (see [docs/harnesses.md](docs/harnesses.md#codex-session-caches)),
 `files_dir`: where files received with messages go (default
 `<user cache dir>/switchworks/files`; see [docs/messaging.md](docs/messaging.md#files)),
@@ -686,10 +688,10 @@ swk dev run --no-node-config --codex-home /tmp/mock-home --approval untrusted "R
 ```
 
 `swk dev run` drives one turn of any harness directly, without a node or
-coordinator: a quick check that a harness works on a machine. Codex gets
-the codex settings of the node's `node.json` (`bin`, `args`, `config`,
-`lean`, `permissions`, `home`) when there is one, so it runs in the
-sandbox the node's sessions get; the `--codex-*` flags override them and
+coordinator: a quick check that a harness works on a machine. Codex and `agy`
+get their settings from the node's `node.json` (`bin`, `args`, `session_env`,
+and harness-specific options) when there is one, so they run as the node's
+sessions do; the `--codex-*` / `--agy-*` flags override them and
 `--no-node-config` leaves them out. With
 `--record FILE` it captures the raw protocol stream, in a file only you
 can read (0600; on Windows the file takes its folder's permissions, so
@@ -697,10 +699,11 @@ keep it in your profile). Like the fleet commands, it strips terminal escapes an
 invisible characters from what agents and harnesses print, so a command
 in an approval prompt shows as it would run.
 
-`swk dev vision-probe [--harness goose] [--model M]` sends the harness an
+`swk dev vision-probe [--harness agy|goose] [--model M]` sends the harness an
 image with a random code and reports PASS if the model reads it back: run
 it on each host with your real configuration to see which models can see
-images. Against the mock provider it checks the image path without a model.
+images (for Codex and `agy`, it reads `node.json` just like `swk dev run`).
+Against the mock provider it checks the image path without a model.
 
 ---
 
@@ -734,7 +737,7 @@ internal/
 ├── adapter/
 │   ├── codexad/          # Codex (codex app-server)
 │   ├── acpad/            # Goose and other ACP agents
-│   └── agyad/            # Antigravity agy (headless stream-json)
+│   └── agyad/            # Antigravity agy (agy acp, headless stream-json fallback)
 ├── harness/              # Harness registry and node.json harness config
 ├── codex/                # app-server JSON-RPC client, contract-tested against schema/codex
 ├── acp/                  # ACP client; acptest is a scripted fake agent

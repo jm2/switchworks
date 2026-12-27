@@ -85,7 +85,7 @@ func TestSendToSeveral(t *testing.T) {
 	res, err = s.router.sendEach(context.Background(), from(a), model.MsgNotify,
 		fleet.SendArgs{ToList: []string{"b", agy.Path}, Text: "look", Attachments: []model.Attachment{{Data: img}}})
 	if err != nil || len(res.Messages) != 2 || res.Messages[0].State != model.MsgDelivered ||
-		res.Messages[1].State != fleet.Refused || !strings.Contains(res.Messages[1].Error, "text only") {
+		res.Messages[1].State != fleet.Refused || !strings.Contains(res.Messages[1].Error, "cannot take images") {
 		t.Fatalf("images: %+v %v", res, err)
 	}
 

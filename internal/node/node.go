@@ -73,6 +73,9 @@ type Config struct {
 		Bin  string   `json:"bin,omitempty"`
 		Args []string `json:"args,omitempty"`
 		agyad.Options
+		// SessionEnv sets variables, and adds PATH directories, for the
+		// commands agy sessions run (see SessionEnv).
+		SessionEnv SessionEnv `json:"session_env,omitzero"`
 	} `json:"agy"`
 
 	// ACP lists Agent Client Protocol agents by harness name. "goose" is
@@ -1168,7 +1171,7 @@ func (n *Node) spawn(ctx context.Context, cmd *wire.SpawnCmd) (json.RawMessage, 
 	if err != nil {
 		return nil, err
 	}
-	if len(images) > 0 && !harness.TakesImages(harnessName) {
+	if len(images) > 0 && !takesImagesFor(harnessName, n.cfg.Agy.Options) {
 		return nil, noImages(harnessName)
 	}
 	if len(images) > 0 && strings.TrimSpace(spec.Prompt) == "" {
@@ -2816,11 +2819,19 @@ func sandboxed(names []string) []string {
 	return out
 }
 
+// takesImagesFor reports whether harness h on a node with agyOpts can take images.
+func takesImagesFor(h string, agyOpts agyad.Options) bool {
+	if h == agyad.Harness && agyOpts.UsesHeadless() {
+		return false
+	}
+	return harness.TakesImages(h)
+}
+
 // takesImages picks the harnesses that can be given images.
-func takesImages(names []string) []string {
+func takesImages(names []string, agyOpts agyad.Options) []string {
 	out := []string{}
 	for _, h := range names {
-		if harness.TakesImages(h) {
+		if takesImagesFor(h, agyOpts) {
 			out = append(out, h)
 		}
 	}
@@ -2830,7 +2841,7 @@ func takesImages(names []string) []string {
 // hello builds the node's greeting.
 func (n *Node) hello() wire.Hello {
 	h := wire.Hello{Protocol: wire.ProtocolVersion, Host: n.cfg.Host, OS: runtime.GOOS, Arch: runtime.GOARCH,
-		Features: []string{wire.FeatureCwdRoot, wire.FeatureAgentSpawn}, Sandboxed: sandboxed(n.Adapters()), Images: takesImages(n.Adapters()),
+		Features: []string{wire.FeatureCwdRoot, wire.FeatureAgentSpawn}, Sandboxed: sandboxed(n.Adapters()), Images: takesImages(n.Adapters(), n.cfg.Agy.Options),
 		Version: version.Version, Adapters: n.Adapters()}
 	if n.filesRoot() != "" {
 		h.Features = append(h.Features, wire.FeatureFiles)

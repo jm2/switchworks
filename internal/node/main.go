@@ -183,7 +183,10 @@ func HarnessOptions(dir string, cfg Config, logf func(string, ...any)) (harness.
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	o := harness.Options{AgyBin: cfg.Agy.Bin, AgyArgs: cfg.Agy.Args, Agy: cfg.Agy.Options, ACP: cfg.ACP, Logf: logf}
+	o := harness.Options{ACP: cfg.ACP, Logf: logf}
+	if err := AgyOptions(cfg, &o); err != nil {
+		return harness.Options{}, err
+	}
 	if err := CodexOptions(cfg, &o, logf); err != nil {
 		return harness.Options{}, err
 	}
@@ -196,6 +199,17 @@ func HarnessOptions(dir string, cfg Config, logf func(string, ...any)) (harness.
 	}
 	o.Stderr = logFile
 	return o, nil
+}
+
+// AgyOptions sets o's agy fields from node.json as the node's sessions get
+// them: agy.bin, agy.args, agy's options and agy.session_env.
+func AgyOptions(cfg Config, o *harness.Options) error {
+	env, err := agyEnv(cfg)
+	if err != nil {
+		return err
+	}
+	o.AgyBin, o.AgyArgs, o.Agy, o.AgyEnv = cfg.Agy.Bin, cfg.Agy.Args, cfg.Agy.Options, env
+	return nil
 }
 
 // CodexOptions sets o's Codex fields from node.json as the node's sessions

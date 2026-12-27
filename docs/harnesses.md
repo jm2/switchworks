@@ -8,8 +8,8 @@ shows what each host offers. Spawn with `--harness <name>`.
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `codex` | `codex app-server` (JSON-RPC, stdio) | yes | yes | per thread (MCP) | yes (`localImage`) | `thread/resume` | done |
 | `goose` | ACP over stdio (`goose acp`) | yes | no (queued) | per session (ACP `mcpServers`) | yes (ACP image blocks) | `session/load` | done; tested against goose 1.54.0, 1.55.0 and 1.61.1 |
-| other ACP agents | ACP over stdio | yes | no (queued) | per session | if advertised | `session/load` or `session/resume` | experimental; tested with a fake ACP agent |
-| `agy` | headless `stream-json` | no (agy never asks) | no (queued) | opt-in, via workspace config | no | `--conversation` | experimental; run against agy 1.4.0 |
+| other ACP agents | ACP over stdio | yes | no (queued) | per session | if advertised | `session/resume` or `session/load` | experimental; tested with a fake ACP agent |
+| `agy` | ACP over stdio (`agy acp`, agy 1.6+); headless `stream-json` fallback | yes over ACP; no in headless | no (queued) | per session over ACP (opt-in workspace config in headless) | yes over ACP; no in headless | `session/resume` (`--conversation` in headless) | experimental; ACP tested against fake agy 1.6.4, headless run against 1.4.0–1.5.20 |
 
 Steering is a Codex feature. For the others, a message sent to a running
 turn (the default mode, `auto`, or `--steer`) is queued for the next turn,
@@ -21,8 +21,9 @@ Switchworks's. As of 2026-11-30, run at least Codex 0.171 (its 0.164 to
 passing the `.git` write checks), Linux (x32 syscalls and `request_key`
 around the network filter) and in child threads that lost their
 restrictions), goose 1.61.1 (three high-severity advisories of
-2026-11-26); agy updates itself. Avoid Codex 0.166 and 0.167, which can
-refuse to resume a thread whose model provider is not the default one.
+2026-11-26); agy updates itself (use agy 1.6+ for ACP mode). Avoid Codex
+0.166 and 0.167, which can refuse to resume a thread whose model provider
+is not the default one.
 
 ## Turns cut off by a restart
 
@@ -42,13 +43,14 @@ Your previous turn (id 019a…) was cut off when Switchworks restarted at 2026-1
 ```
 
 The same goes for a turn cut off while the node keeps running, when
-Codex's app-server crashes under it: the adapter restarts app-server and
-resumes the thread, and the message then says the turn "was cut off when
-Codex restarted". It goes once per interruption, together with any
-messages that waited in the queue, and never to a stopped session or one
-whose harness still runs the turn. Set `"continue_interrupted": false` in `node.json` to turn it
-off. A node upgraded from a version before 0.1.7 has no saved turn yet, so
-a turn its restart for the upgrade cut off is not continued.
+Codex's app-server or an ACP agent (including `agy acp`) crashes under it:
+the adapter restarts the process and resumes the session, and the message
+then says the turn "was cut off when <harness> restarted". It goes once per
+interruption, together with any messages that waited in the queue, and never
+to a stopped session or one whose harness still runs the turn. Set
+`"continue_interrupted": false` in `node.json` to turn it off. A node
+upgraded from a version before 0.1.7 has no saved turn yet, so a turn its
+restart for the upgrade cut off is not continued.
 
 ## Models without a translation proxy
 
@@ -843,9 +845,10 @@ has the limits and the rules for files agents attach). Per harness:
   out of the protocol stream. Steering with images works too.
 - **Goose and other ACP agents**: ACP image content blocks, only when the
   agent advertises `promptCapabilities.image` (see below).
-- **agy**: refused. agy's headless docs say of the stream-json input that
-  "text is the only supported block type"; any other block ends the
-  session.
+- **agy**: over `agy acp` (default on agy 1.6+), ACP image content blocks
+  when the agent advertises `promptCapabilities.image`. In headless
+  `stream-json` mode (`protocol: "headless"`, `per_turn: true`, or pre-ACP
+  agy), refused — headless docs say "text is the only supported block type".
 
 A harness that takes images does not mean the model sees them. A model
 without vision, a provider without image input, or an "OpenAI- or
@@ -856,6 +859,7 @@ host's configuration with the vision probe:
 ```sh
 swk dev vision-probe                           # codex with its configured model
 swk dev vision-probe --model <model>
+swk dev vision-probe --harness agy             # agy over ACP (reads node.json)
 swk dev vision-probe --harness goose           # goose with its configured provider
 swk dev vision-probe --harness goose-deepseek --acp-bin goose --acp-args acp    # or any ACP agent
 ```
@@ -863,10 +867,10 @@ swk dev vision-probe --harness goose-deepseek --acp-bin goose --acp-args acp    
 It draws a random six-character code into a PNG (with a built-in bitmap
 font), sends it with "Reply with only the code in this image." in a new
 session in an empty temporary directory, and prints PASS or FAIL with the
-model's answer. It runs the harness directly with your own configuration
-and keys, like `swk dev run`, so a goose configured in `node.json` needs
-the same environment (or its own `goose configure`). `--save FILE` keeps
-the image.
+model's answer. For `codex` and `agy`, it reads `node.json` from
+`--node-dir` just like `swk dev run` (`--no-node-config` ignores it); a
+goose configured in `node.json` still needs its own environment (or
+`goose configure`). `--save FILE` keeps the image.
 
 The probe image also carries its code in a PNG text chunk that no real
 model reads. The mock provider (`swk dev mock-provider`) and the fake
@@ -991,10 +995,12 @@ started outside Switchworks.
 
 ## agy (Antigravity CLI)
 
-Built from agy's documented headless mode, tested against a fake that
-emits the documented events, run against agy 1.4.0 in the 2026-10-16
-fleet test, and its permission modes checked against agy 1.5.20 on
-2026-11-30. Record a stream with `swk dev run --harness agy --record
+By default (`"protocol": "auto"`), Switchworks drives `agy acp` whenever the
+installed `agy` binary advertises the `acp` subcommand (tested against a fake
+matching `agy 1.6.4`'s `initialize`, `session/resume`, `call_mcp_tool` /
+`mcp_<server>_<tool>`, `autoReview` and `turnUsage` shapes) and falls back to
+headless `stream-json` for older binaries, `"protocol": "headless"`, or
+`"per_turn": true`. Record a stream with `swk dev run --harness agy --record
 agy.jsonl "hello"` and report anything that renders oddly.
 
 `node.json`:
@@ -1003,17 +1009,99 @@ agy.jsonl "hello"` and report anything that renders oddly.
 "agy": {
   "bin": "agy",
   "args": [],
+  "protocol": "auto",
+  "thought_level": "",
+  "telemetry": false,
+  "auto_compact_tokens": 0,
   "per_turn": false,
   "fleet_tools": false,
-  "slash_commands": false
+  "slash_commands": false,
+  "session_env": {
+    "set": {},
+    "path_prepend": [],
+    "path_append": []
+  }
 }
 ```
+
+### ACP mode (`agy acp`, default on agy 1.6+)
+
+- **Process.** One `agy acp` process per session over JSON-RPC stdio,
+  reopened with `session/resume` (preferred over `session/load` so history is
+  not replayed and discarded). Telemetry is disabled (`--disable-telemetry`)
+  unless `"telemetry": true`, and `AGY_CLI_DISABLE_AUTO_UPDATE=1` is set
+  unless overridden in `session_env`. Set `"auto_compact_tokens"` to pass
+  `AGY_CLI_AUTO_COMPACT_OVERRIDE` (agy 1.5.32+), and `"thought_level"`
+  (`None`, `Low`, `Medium`, `High`, `Extra`, `Max`) to set the ACP
+  `thought_level` config option. Sandboxed writable (`workspace-write`)
+  sessions also receive their own `session_cache` directory via `--add-dir`,
+  `XDG_CACHE_HOME`, and `CCACHE_DIR` (when `agy acp` offers `--add-dir` and
+  the variable is not overridden in `session_env`), matching Codex. Startup
+  and resume errors add hints when `agy` needs interactive login or when a
+  conversation was cleaned with `agy conversations clean`.
+- **Approvals and live policy switching.** Tool permission prompts are
+  relayed through Switchworks's approval UI (`allow_once` / `reject_once` /
+  `cancel`; `agy 1.6.4` does not yet offer `allow_always`), with Auto mode's
+  `_meta.antigravity.autoReview` reason shown when present. Writable
+  sandboxed sessions support `swk policy` (`Caps.Policy: true`);
+  `danger-full-access` and `read-only` sessions refuse policy changes because
+  `--dangerously-skip-permissions` and read-only enforcement cannot be lifted
+  at runtime.
+- **Images.** Advertised via ACP `promptCapabilities.image` (`Caps.Images:
+  true`) and verified with `swk dev vision-probe --harness agy`. Nodes
+  configured with `protocol: "headless"` or `per_turn: true` do not advertise
+  `agy` image support.
+- **Fleet tools.** Passed per session in `session/new` / `session/resume`
+  `mcpServers`, opted into eager tool schema loading via
+  `_meta.antigravity.eagerMcpServers` (agy 1.5.26+, avoiding lazy `read_file`
+  schema discovery), and auto-approved on `session/request_permission`
+  (supporting both lazy `call_mcp_tool` and eager `mcp_<server>_<tool>`),
+  with no `.agents/mcp_config.json` or global `settings.json` edits and no
+  need to enable `fleet_tools`.
+- **Interrupt and crash recovery.** `Interrupt` sends `session/cancel`
+  without killing the process (unless it ignores cancel past the grace
+  window). If `agy acp` exits mid-turn, `TurnCompleted.HarnessExited` is set
+  so `continue_interrupted` resumes the session automatically once reopened.
+- **Usage.** `Antigravity ACP Server` reports per-turn usage in
+  `PromptResponse.usage` (summed across turns, never differenced) and streams
+  `_meta.antigravity.turnUsage` on `usage_update` notifications so failed
+  turns still record token usage.
+- **Permissions and `read-only` in ACP mode:**
+
+  | Sandbox | Approval policy | agy acp flags & mode | Behavior |
+  | --- | --- | --- | --- |
+  | `danger-full-access` | any | `--dangerously-skip-permissions` | everything runs unasked |
+  | `workspace-write` (or none) | `on-request` | `--sandbox`, mode `auto` (falls back to `default` with a warning if unavailable) | workspace edits and sandboxed commands proceed; escalated actions ask through Switchworks |
+  | `workspace-write` (or none) | `never`, `on-failure` | `--sandbox`, mode `accept-edits` | edits proceed; commands and non-fleet MCP calls ask |
+  | `workspace-write` (or none) | `untrusted` (or none) | `--sandbox`, mode `default` | edits, commands and non-fleet MCP calls ask |
+  | `read-only` | any | `--sandbox`, mode `default` + adapter read-only gate + `settings.json` preflight | fleet tools allowed; edits, commands and mutating tools auto-rejected |
+
+  `agy acp` on 1.6.4 still has no `--settings` flag (once upstream adds it,
+  Switchworks will pass the same `write_file(*)` deny payload automatically).
+  Until then, a `read-only` ACP session checks
+  `~/.gemini/antigravity-cli/settings.json` before starting: if the file
+  cannot be read, sets an auto-proceed `toolPermission`, or has a file-write
+  or `*` `permissions.allow` rule, the session refuses to start (fail closed;
+  remove the rule or use `"protocol": "headless"`). Pre-approved `command(...)`
+  rules produce a warning because `agy acp` inherits them.
+- **Remaining upstream gaps as of agy 1.6.4.** `--sandbox` still confines
+  only `run_command`, not file-edit tools (`write_file`, `replace_file_content`),
+  and Auto/accept-edits edits are not confined to the workspace; `agy acp`
+  also lacks `--disable-slash-commands` (messages starting with `/` can still
+  trigger agy commands until upstream adds the flag, at which point
+  Switchworks will pass it unless `slash_commands: true`), workspace-hook
+  trust guards, and mid-turn steering (ACP has no steer). Because of the
+  missing file-edit sandbox and mixed-version nodes, the coordinator keeps
+  its existing `agy` agent-spawn guards intact.
+
+### Headless mode (`protocol: "headless"`, `per_turn: true`, or pre-ACP agy)
 
 - **Process.** One long-lived `agy --output-format stream-json
   --input-format stream-json` process per session; each message is a
   `{"event":"user",...}` line and each turn ends with its own `result`.
   `per_turn: true` runs one process per turn instead. Either way the
-  conversation continues with `--conversation <id>`.
+  conversation continues with `--conversation <id>`. Headless input is text
+  only (`Caps.Images: false`).
 - **Transcript.** `step_update` events become items: agent text streams
   as a message, and tool steps become commands, file changes, MCP tool
   calls or generic tool items by tool name.
@@ -1075,8 +1163,8 @@ agy.jsonl "hello"` and report anything that renders oddly.
 - **Spawned by an agent.** Because of the above, the coordinator treats agy
   as not enforcing a sandbox: an agent of another harness may spawn agy
   only if it has `danger-full-access` itself, or `allow_unsandboxed_spawn`
-  is set (and, since headless agy never asks, only with approval policy
-  `never`, or `allow_unapproved_spawn`). See [messaging](messaging.md).
+  is set (and, because older/headless nodes never ask, only with approval
+  policy `never`, or `allow_unapproved_spawn`). See [messaging](messaging.md).
 - **What to expect.** With permissions skipped, agy 1.4.0 finished the
   fleet test's coding task correctly, but took about eleven minutes and
   ten times the tokens Codex and goose used, and read other conversations'
@@ -1084,25 +1172,25 @@ agy.jsonl "hello"` and report anything that renders oddly.
   Give it full access only in workspaces and on machines where that is
   acceptable.
 - **Slash commands.** A message that starts with `/` reaches agy's model
-  as text: the node passes `--disable-slash-commands` (when agy lists it
-  in `--help`), since messages come from other agents as well as from
-  people, and a command agy answers itself, such as `/usage`, ends a
+  as text: in headless mode the node passes `--disable-slash-commands` (when
+  agy lists it in `--help`), since messages come from other agents as well as
+  from people, and a command agy answers itself, such as `/usage`, ends a
   headless session (exit code 2). `"slash_commands": true` lets agy run
   them, skills included.
-- **Interrupt** stops the process; the next message starts a new one on
-  the same conversation. The turn is reported as interrupted.
-- **Usage and duration.** agy reports both cumulatively per process in
-  stream mode; Switchworks records the per-turn difference and times turns
-  itself. agy's input count excludes cache reads, which are added in so
-  agy's figures compare with Codex's. Usage comes only with a turn's
+- **Interrupt** stops the process in headless mode; the next message starts
+  a new one on the same conversation. The turn is reported as interrupted.
+- **Usage and duration.** Headless agy reports both cumulatively per process
+  in stream mode; Switchworks records the per-turn difference and times turns
+  itself. Headless agy's input count excludes cache reads, which are added in
+  so agy's figures compare with Codex's. Usage comes only with a turn's
   `result`: an interrupted turn still gets one (agy ends the turn when its
   stdin closes), but a turn whose process crashes or is killed before
   writing it is not counted.
-- **Fleet tools** (`fleet_tools: true`): agy has no per-run MCP option, so
-  for a new session the node adds an entry named `swk-` and 16 random hex
-  digits (exactly `command` and `args`, nothing else) to
-  `<cwd>/.agents/mcp_config.json`, keeping any other entries, and lists
-  the file in `.git/info/exclude` if it created it. Sessions running in
+- **Fleet tools (headless only, `fleet_tools: true`):** Headless agy has no
+  per-run MCP option, so for a new session the node adds an entry named
+  `swk-` and 16 random hex digits (exactly `command` and `args`, nothing
+  else) to `<cwd>/.agents/mcp_config.json`, keeping any other entries, and
+  lists the file in `.git/info/exclude` if it created it. Sessions running in
   the same workspace share that entry. Unless the session skips
   permissions, the node also adds `mcp(swk-<those digits>/*)` to
   `permissions.allow` in agy's global settings, and says so in a warning:

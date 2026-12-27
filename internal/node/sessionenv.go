@@ -40,6 +40,10 @@ func (e SessionEnv) empty() bool {
 // the name the node's environment uses for it ("Path" on Windows), so the
 // app-server does not get two of them.
 func sessionEnv(e SessionEnv, environ []string, foldCase bool, sep string) (map[string]string, error) {
+	return sessionEnvFor("codex", e, environ, foldCase, sep)
+}
+
+func sessionEnvFor(section string, e SessionEnv, environ []string, foldCase bool, sep string) (map[string]string, error) {
 	if e.empty() {
 		return nil, nil
 	}
@@ -66,12 +70,12 @@ func sessionEnv(e SessionEnv, environ []string, foldCase bool, sep string) (map[
 	pathSet := len(e.PathPrepend) > 0 || len(e.PathAppend) > 0
 	for k, v := range e.Set {
 		if k == "" || strings.ContainsAny(k, "=\x00") {
-			return nil, fmt.Errorf("node.json codex.session_env.set: bad variable name %q", k)
+			return nil, fmt.Errorf("node.json %s.session_env.set: bad variable name %q", section, k)
 		}
 		if strings.ContainsRune(v, 0) {
-			return nil, fmt.Errorf("node.json codex.session_env.set.%s: the value has a NUL byte", k)
+			return nil, fmt.Errorf("node.json %s.session_env.set.%s: the value has a NUL byte", section, k)
 		}
-		if same(k, "CODEX_HOME") {
+		if section == "codex" && same(k, "CODEX_HOME") {
 			return nil, errors.New("node.json codex.session_env.set: use codex.home for CODEX_HOME")
 		}
 		if same(k, "PATH") {
@@ -85,7 +89,7 @@ func sessionEnv(e SessionEnv, environ []string, foldCase bool, sep string) (map[
 		out[k] = v
 	}
 	if pathSet {
-		dirs, err := pathDirs(e, pathVal, sep, same)
+		dirs, err := pathDirs(section, e, pathVal, sep, same)
 		if err != nil {
 			return nil, err
 		}
@@ -95,7 +99,7 @@ func sessionEnv(e SessionEnv, environ []string, foldCase bool, sep string) (map[
 }
 
 // pathDirs is base with the session_env directories added, each once.
-func pathDirs(e SessionEnv, base, sep string, same func(a, b string) bool) (string, error) {
+func pathDirs(section string, e SessionEnv, base, sep string, same func(a, b string) bool) (string, error) {
 	var list []string
 	add := func(d string) {
 		if d == "" {
@@ -113,12 +117,12 @@ func pathDirs(e SessionEnv, base, sep string, same func(a, b string) bool) (stri
 		for _, d := range dirs {
 			x, err := expandHome(d)
 			if err != nil {
-				return nil, fmt.Errorf("node.json codex.session_env.%s: %w", field, err)
+				return nil, fmt.Errorf("node.json %s.session_env.%s: %w", section, field, err)
 			}
 			// A relative entry would make lookups depend on each command's
 			// working directory, which an agent controls.
 			if !filepath.IsAbs(x) || strings.ContainsRune(x, 0) || strings.Contains(x, sep) {
-				return nil, fmt.Errorf("node.json codex.session_env.%s: %q is not an absolute directory", field, d)
+				return nil, fmt.Errorf("node.json %s.session_env.%s: %q is not an absolute directory", section, field, d)
 			}
 			out = append(out, filepath.Clean(x))
 		}
@@ -158,4 +162,9 @@ func codexEnv(cfg Config) (map[string]string, error) {
 		env["CODEX_HOME"] = cfg.Codex.Home
 	}
 	return env, nil
+}
+
+// agyEnv is the environment overrides agy starts with, from agy.session_env.
+func agyEnv(cfg Config) (map[string]string, error) {
+	return sessionEnvFor("agy", cfg.Agy.SessionEnv, os.Environ(), runtime.GOOS == "windows", string(os.PathListSeparator))
 }

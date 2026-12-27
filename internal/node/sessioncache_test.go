@@ -96,11 +96,11 @@ func TestSessionCacheLifecycle(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, "spool"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	codexA, fakeA := &specAdapter{}, &specAdapter{}
+	codexA, agyA, fakeA := &specAdapter{}, &specAdapter{}, &specAdapter{}
 	var cfg Config
 	cfg.SessionCache.Dir = root
 	n := &Node{dir: dir, cfg: cfg, logf: t.Logf, sessions: map[string]*session{},
-		adapters: map[string]adapter.Adapter{"codex": codexA, "fake": fakeA}}
+		adapters: map[string]adapter.Adapter{"codex": codexA, "agy": agyA, "fake": fakeA}}
 	t.Cleanup(func() { closeSpools(n) })
 	spawn := func(harnessName string) string {
 		t.Helper()
@@ -124,6 +124,22 @@ func TestSessionCacheLifecycle(t *testing.T) {
 	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o700 {
 		t.Fatalf("cache dir mode %v", fi.Mode().Perm())
 	}
+	// agy gets a session cache dir in ACP mode (default), not in headless mode.
+	agyID := spawn("agy")
+	wantAgy := filepath.Join(realRoot, agyID)
+	if got := agyA.started[0].CacheDir; got != wantAgy {
+		t.Fatalf("agy ACP cache dir %q, want %q", got, wantAgy)
+	}
+	n.cfg.Agy.Protocol = "headless"
+	if d := n.sessionCache("agy", ulid.New()); d != "" {
+		t.Fatalf("agy headless got cache dir %q", d)
+	}
+	n.cfg.Agy.Protocol = ""
+	n.cfg.Agy.PerTurn = true
+	if d := n.sessionCache("agy", ulid.New()); d != "" {
+		t.Fatalf("agy per_turn got cache dir %q", d)
+	}
+	n.cfg.Agy.PerTurn = false
 	if other := spawn("fake"); fakeA.started[0].CacheDir != "" {
 		t.Fatalf("a %s session got a cache dir", other)
 	}

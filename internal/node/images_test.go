@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/jm2/switchworks/internal/adapter"
+	"github.com/jm2/switchworks/internal/adapter/agyad"
 	"github.com/jm2/switchworks/internal/attach"
 	"github.com/jm2/switchworks/internal/model"
 )
@@ -171,9 +172,14 @@ func TestFormatMessageCredential(t *testing.T) {
 }
 
 func TestHelloImages(t *testing.T) {
-	got := takesImages([]string{"agy", "codex", "goose"})
-	if strings.Join(got, ",") != "codex,goose" {
-		t.Fatalf("images %v", got)
+	if got := takesImages([]string{"agy", "codex", "goose"}, agyad.Options{}); strings.Join(got, ",") != "agy,codex,goose" {
+		t.Fatalf("acp agy images %v", got)
+	}
+	if got := takesImages([]string{"agy", "codex", "goose"}, agyad.Options{Protocol: "headless"}); strings.Join(got, ",") != "codex,goose" {
+		t.Fatalf("headless agy images %v", got)
+	}
+	if got := takesImages([]string{"agy", "codex", "goose"}, agyad.Options{PerTurn: true}); strings.Join(got, ",") != "codex,goose" {
+		t.Fatalf("per-turn agy images %v", got)
 	}
 }
 

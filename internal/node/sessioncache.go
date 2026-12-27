@@ -80,12 +80,21 @@ func (n *Node) cacheDirFor(id string) string {
 }
 
 // sessionCache is the cache directory a session of harnessName gets:
-// only Codex sessions have one (codexad makes it writable per thread).
+// Codex sessions (codexad makes it writable per thread) and agy ACP
+// sessions (agyad passes --add-dir and points XDG_CACHE_HOME/CCACHE_DIR
+// at it under --sandbox).
 func (n *Node) sessionCache(harnessName, id string) string {
-	if harnessName != "codex" && harnessName != "" {
+	switch harnessName {
+	case "codex", "":
+		return n.cacheDirFor(id)
+	case "agy":
+		if n.cfg.Agy.UsesHeadless() {
+			return ""
+		}
+		return n.cacheDirFor(id)
+	default:
 		return ""
 	}
-	return n.cacheDirFor(id)
 }
 
 // dropCache removes session id's cache directory.

@@ -215,7 +215,7 @@ undeliverable images before storing the message:
 | --- | --- | --- |
 | Codex | yes | `localImage` inputs: the node writes each image to a private file and app-server reads it |
 | Goose and other ACP agents | if the agent advertises `promptCapabilities.image` (goose 1.54 does) | ACP `image` content blocks after the text |
-| agy | no | its headless stream-json input documents text blocks only |
+| agy | over ACP (`agy acp`), if the agent advertises `promptCapabilities.image` (agy 1.6 does); no in headless mode | ACP `image` content blocks; headless `stream-json` input documents text blocks only |
 
 Whether the *model* sees the image is a separate question: a model without
 vision, or a provider endpoint that drops images, gets the text only. Use

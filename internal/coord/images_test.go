@@ -35,11 +35,22 @@ func TestRouterImages(t *testing.T) {
 	s := testServer(t, Guards{})
 	r := s.router
 	_ = s.store.UpsertHost(model.Host{ID: "devbox", Images: []string{"codex", "goose"}})
+	_ = s.store.UpsertHost(model.Host{ID: "agybox", Images: []string{"agy", "codex"}})
 	_ = s.store.UpsertHost(model.Host{ID: "oldbox"})
 	a := addSession(t, s, "devbox", "a")
 	b := addSession(t, s, "devbox", "b")
 	old := addSession(t, s, "oldbox", "c")
-	agy := addSession(t, s, "devbox", "agy", func(x *model.Session) { x.Harness = "agy" })
+	agyOld := addSession(t, s, "devbox", "agy", func(x *model.Session) { x.Harness = "agy" })
+	agyHeadless := addSession(t, s, "agybox", "agy-headless", func(x *model.Session) {
+		x.Harness = "agy"
+		x.NativeRef = &model.NativeRef{Harness: "agy", ID: "conv-1"}
+		x.Caps = model.Caps{Message: true}
+	})
+	agyACP := addSession(t, s, "agybox", "agy-acp", func(x *model.Session) {
+		x.Harness = "agy"
+		x.NativeRef = &model.NativeRef{Harness: "agy", ID: "acp-1"}
+		x.Caps = model.Caps{Message: true, Approve: true, Images: true}
+	})
 	gooseNo := addSession(t, s, "devbox", "goose", func(x *model.Session) {
 		x.Harness = "goose"
 		x.NativeRef = &model.NativeRef{Harness: "goose", ID: "g1"}
@@ -82,7 +93,11 @@ func TestRouterImages(t *testing.T) {
 		}
 	}
 	refused(old.Path, "older swk node", fleet.SendArgs{})
-	refused(agy.Path, "text only", fleet.SendArgs{})
+	refused(agyOld.Path, "does not offer images", fleet.SendArgs{})
+	refused(agyHeadless.Path, "text only", fleet.SendArgs{})
+	if _, err := r.send(ctx, from(a), model.MsgNotify, fleet.SendArgs{To: agyACP.Path, Text: "look", Attachments: att}); err != nil {
+		t.Fatalf("send to agy ACP session: %v", err)
+	}
 	refused(gooseNo.Path, "does not advertise image prompts", fleet.SendArgs{})
 	refused(b.Path, "older swk node", fleet.SendArgs{Images: []string{"shot.png"}}) // paths reaching the coordinator
 	refused(b.Path, "not a PNG", fleet.SendArgs{Attachments: []model.Attachment{{Data: []byte("<svg/>")}}})

@@ -8,9 +8,9 @@
 // affects that session, and per-session environment (model provider keys)
 // stays separate. Turns are session/prompt calls; tool permission requests
 // become Switchworks approvals; Interrupt is session/cancel. After a node
-// restart or an agent crash the session is reopened with session/load
-// (history replay is discarded: the coordinator already has it) or, if the
-// agent only offers that, session/resume.
+// restart or an agent crash the session is reopened with session/resume
+// when offered, or session/load (history replay is discarded: the
+// coordinator already has it).
 //
 // The fleet tools are attached per session through session/new's
 // mcpServers, the same way Codex gets them.
@@ -43,6 +43,28 @@ import (
 // Goose is the built-in ACP agent's harness name.
 const Goose = "goose"
 
+// PermissionAction is a Config.PermissionCheck verdict on an ACP
+// permission request before it is shown to a person.
+type PermissionAction int
+
+const (
+	PermissionAsk PermissionAction = iota
+	PermissionAllow
+	PermissionDeny
+)
+
+// ToolInfo summarizes a classified tool call for Config.PermissionCheck.
+type ToolInfo struct {
+	ItemType string // commandExecution | fileChange | mcpToolCall | toolCall
+	Kind     string // ACP tool kind (read, edit, execute, ...)
+	Name     string
+	Title    string
+	Server   string // mcpToolCall
+	Tool     string // mcpToolCall
+	Command  string // commandExecution
+	Paths    []string
+}
+
 // Config configures one ACP agent.
 type Config struct {
 	Harness string            // harness name, e.g. "goose"
@@ -54,6 +76,33 @@ type Config struct {
 	// untrusted) to the agent's session mode id. Unset policies fall back
 	// to well-known mode names (see defaultModes).
 	Modes map[string]string
+
+	// ConfigOptions are extra session/set_config_option values applied at
+	// start and reopen (e.g. {"thought_level": "High"}).
+	ConfigOptions map[string]string
+
+	// ArgsFor, if set, returns the argv, environment overrides, and any
+	// startup warnings for one session's agent process, replacing Args
+	// when non-nil. Returning an error refuses to start the session.
+	ArgsFor func(spec adapter.StartSpec) (args []string, env map[string]string, warns []string, err error)
+
+	// ModesFor, if set, returns the candidate session mode ids for a
+	// session and approval policy in preference order, and whether runtime
+	// policy switches (SetApprovalPolicy) are allowed.
+	ModesFor func(spec adapter.StartSpec, policy string) (candidates []string, allowSwitch bool)
+
+	// PolicyStrict, if set, reports whether a missing or rejected mode for
+	// policy must fail session startup. When nil, every non-empty policy
+	// other than "never" is strict.
+	PolicyStrict func(spec adapter.StartSpec, policy string) bool
+
+	// PermissionCheck, if set, inspects permission requests after fleet
+	// tool auto-approval and may allow or deny them automatically.
+	PermissionCheck func(spec adapter.StartSpec, tool ToolInfo) (PermissionAction, string)
+
+	// SessionMeta, if set, returns optional _meta JSON attached to
+	// session/new, session/resume and session/load requests.
+	SessionMeta func(spec adapter.StartSpec) json.RawMessage
 
 	Stderr io.Writer
 	Tap    jsonrpc.Tap
@@ -248,6 +297,9 @@ type handle struct {
 	// based on (or the first one seen, if none was sent yet).
 	gooseAcc  *model.Usage
 	gooseSent *model.Usage
+	// turnUsage is the latest per-turn usage streamed in usage_update's
+	// _meta.antigravity.turnUsage during the active turn.
+	turnUsage *acp.Usage
 	// images: the agent's initialize response advertised
 	// promptCapabilities.image (kept across restarts of the agent).
 	images    bool
@@ -276,6 +328,10 @@ func (h *handle) Caps() model.Caps {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	policy := h.setup != nil && (h.setup.Modes != nil || h.setup.Option("mode") != nil)
+	if policy && h.a.cfg.ModesFor != nil {
+		_, allow := h.a.cfg.ModesFor(h.spec, h.spec.ApprovalPolicy)
+		policy = allow
+	}
 	return model.Caps{Message: true, Interrupt: true, Stop: true, Approve: true, Images: h.images, Policy: policy}
 }
 
@@ -297,8 +353,15 @@ func (h *handle) setStatus(s, detail string) {
 }
 
 func (h *handle) env() map[string]string {
+	return h.envWith(nil)
+}
+
+func (h *handle) envWith(extra map[string]string) map[string]string {
 	env := map[string]string{}
 	for k, v := range h.a.cfg.Env {
+		env[k] = v
+	}
+	for k, v := range extra {
 		env[k] = v
 	}
 	for k, v := range h.spec.Env {
@@ -338,28 +401,49 @@ func (h *handle) open(ctx context.Context, sessionID string) error {
 	if err := proc.CheckPinned(h.spec.CwdRoot, h.spec.Cwd); err != nil {
 		return err
 	}
+	args := h.a.cfg.Args
+	env := h.env()
+	var startWarns []string
+	if h.a.cfg.ArgsFor != nil {
+		var extraEnv map[string]string
+		var err error
+		args, extraEnv, startWarns, err = h.a.cfg.ArgsFor(h.spec)
+		if err != nil {
+			return err
+		}
+		if len(extraEnv) > 0 {
+			env = h.envWith(extraEnv)
+		}
+	}
 	c, err := acp.Start(ctx, acp.Options{
-		Bin: h.a.cfg.Bin, Args: h.a.cfg.Args, Dir: h.spec.Cwd, Env: h.env(),
+		Bin: h.a.cfg.Bin, Args: args, Dir: h.spec.Cwd, Env: env,
 		Stderr: h.a.cfg.Stderr, Tap: h.a.cfg.Tap,
 	}, h)
 	if err != nil {
 		return err
 	}
 	var setup *acp.SessionSetup
+	var meta json.RawMessage
+	if h.a.cfg.SessionMeta != nil {
+		meta = h.a.cfg.SessionMeta(h.spec)
+	}
 	resumed := sessionID != ""
 	switch {
 	case !resumed:
-		setup, err = c.NewSession(ctx, acp.NewSessionRequest{Cwd: h.spec.Cwd, McpServers: h.mcpServers()})
+		setup, err = c.NewSession(ctx, acp.NewSessionRequest{Cwd: h.spec.Cwd, McpServers: h.mcpServers(), Meta: meta})
+	case c.Info.CanResume():
+		// Prefer session/resume over session/load when the agent supports
+		// both: Switchworks already keeps the history, so replaying it
+		// only to discard it wastes work.
+		setup, err = c.ResumeSession(ctx, acp.LoadSessionRequest{SessionID: sessionID, Cwd: h.spec.Cwd, McpServers: h.mcpServers(), Meta: meta})
 	case c.Info.AgentCapabilities.LoadSession:
 		h.mu.Lock()
 		h.replaying = true
 		h.mu.Unlock()
-		setup, err = c.LoadSession(ctx, acp.LoadSessionRequest{SessionID: sessionID, Cwd: h.spec.Cwd, McpServers: h.mcpServers()})
+		setup, err = c.LoadSession(ctx, acp.LoadSessionRequest{SessionID: sessionID, Cwd: h.spec.Cwd, McpServers: h.mcpServers(), Meta: meta})
 		h.mu.Lock()
 		h.replaying = false
 		h.mu.Unlock()
-	case c.Info.CanResume():
-		setup, err = c.ResumeSession(ctx, acp.LoadSessionRequest{SessionID: sessionID, Cwd: h.spec.Cwd, McpServers: h.mcpServers()})
 	default:
 		err = fmt.Errorf("%s cannot reopen sessions (no session/load or session/resume)", c.Info.AgentName())
 	}
@@ -388,6 +472,10 @@ func (h *handle) open(ctx context.Context, sessionID string) error {
 	h.agentName = c.Info.AgentName()
 	h.setup = setup
 	h.mu.Unlock()
+	for _, w := range startWarns {
+		h.a.cfg.Logf("%s: %s", h.a.cfg.Harness, w)
+		h.emit(model.KindWarning, model.ErrorEvent{Message: w})
+	}
 	h.a.cfg.Logf("%s: session %s %s (pid %d, %s)", h.a.cfg.Harness, setup.SessionID,
 		map[bool]string{true: "reopened", false: "started"}[resumed], c.Pid(), c.Info.AgentName())
 	h.emit(model.KindSessionRegistered, model.SessionRegistered{
@@ -398,16 +486,16 @@ func (h *handle) open(ctx context.Context, sessionID string) error {
 	return nil
 }
 
-// configure applies provider, model and approval mode to a new or reopened
-// session. Provider and model failures are warnings: the session still
-// works with the agent's own defaults. An approval policy stricter than
-// never must hold, since the agent's default mode may run tools without
-// asking: when it cannot be applied the session is refused. The one
-// exception is a person's spawn on an agent with no session modes at all,
-// where the agent's own configuration decides and the session gets a
-// warning; a session an agent spawned (it has a cwd root, or ByAgent) is
-// refused even then, as the child must not run with fewer approvals than
-// its parent asked for.
+// configure applies provider, model, extra config options and approval mode to
+// a new or reopened session. Provider, model and extra config failures are
+// warnings: the session still works with the agent's own defaults. An approval
+// policy stricter than never must hold, since the agent's default mode may run
+// tools without asking: when it cannot be applied the session is refused. The
+// one exception is a person's spawn on an agent with no session modes at all,
+// where the agent's own configuration decides and the session gets a warning;
+// a session an agent spawned (it has a cwd root, or ByAgent) is refused even
+// then, as the child must not run with fewer approvals than its parent asked
+// for.
 func (h *handle) configure(ctx context.Context, c *acp.Client, s *acp.SessionSetup) error {
 	var modeErr error
 	warn := func(format string, args ...any) {
@@ -443,31 +531,52 @@ func (h *handle) configure(ctx context.Context, c *acp.Client, s *acp.SessionSet
 			warn("%s has no model option; set its model in its own config or env", h.a.cfg.Harness)
 		}
 	}
+	if len(h.a.cfg.ConfigOptions) > 0 {
+		keys := make([]string, 0, len(h.a.cfg.ConfigOptions))
+		for k := range h.a.cfg.ConfigOptions {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			v := h.a.cfg.ConfigOptions[k]
+			if v == "" {
+				continue
+			}
+			if o := s.Option(k); o != nil {
+				if o.Current() != v {
+					set(k, v)
+				}
+			} else {
+				warn("%s has no %s option", h.a.cfg.Harness, k)
+			}
+		}
+	}
 	h.mu.Lock()
 	policy := h.spec.ApprovalPolicy // SetApprovalPolicy may change it
 	h.mu.Unlock()
 	hasModes := s.Modes != nil && len(s.Modes.AvailableModes) > 0 || s.Option("mode") != nil
-	if mode := h.modeFor(s, policy); mode != "" {
-		if o := s.Option("mode"); o != nil {
-			if o.Current() != mode {
-				if opts, err := c.SetConfigOption(ctx, s.SessionID, "mode", mode); err != nil {
-					modeErr = fmt.Errorf("could not set mode to %q: %w", mode, err)
-				} else if len(opts) > 0 {
-					s.ConfigOptions = opts
-				}
-			}
-		} else if s.Modes != nil && s.Modes.CurrentModeID != mode {
-			if err := c.SetMode(ctx, s.SessionID, mode); err != nil {
-				modeErr = fmt.Errorf("could not set mode %q: %w", mode, err)
+	reqModes, available := h.modeCandidates(s, policy)
+	if len(available) > 0 {
+		applied, firstErr := h.applyModeCandidates(ctx, c, s, available)
+		if applied == "" {
+			modeErr = firstErr
+		} else if h.a.cfg.ModesFor != nil && len(reqModes) > 0 && applied != reqModes[0] {
+			if firstErr != nil {
+				warn("could not set mode %q (%v); using %q", reqModes[0], firstErr, applied)
+			} else {
+				warn("mode %q is not available for this session; using %q", reqModes[0], applied)
 			}
 		}
-	} else if policy != "" {
+	} else if len(reqModes) > 0 {
 		modeErr = fmt.Errorf("no session mode matches approval policy %q", policy)
 		if !hasModes {
 			modeErr = fmt.Errorf("%s offers no session modes to apply approval policy %q with", h.a.cfg.Harness, policy)
 		}
 	}
 	stricter := policy != "" && policy != "never"
+	if h.a.cfg.PolicyStrict != nil {
+		stricter = h.a.cfg.PolicyStrict(h.spec, policy)
+	}
 	switch {
 	case modeErr == nil:
 	case stricter && (h.spec.ByAgent || h.spec.CwdRoot != ""):
@@ -491,11 +600,48 @@ func (h *handle) configure(ctx context.Context, c *acp.Client, s *acp.SessionSet
 	return nil
 }
 
-// modeFor picks the agent's mode for approval policy p.
-func (h *handle) modeFor(s *acp.SessionSetup, p string) string {
-	if p == "" {
-		return ""
+// applyModeCandidates tries each candidate mode in order until one succeeds.
+// It returns the applied mode id (and any error from an earlier rejected
+// candidate) or ("", err) when none succeeded.
+func (h *handle) applyModeCandidates(ctx context.Context, c *acp.Client, s *acp.SessionSetup, candidates []string) (string, error) {
+	var firstErr error
+	for _, mode := range candidates {
+		if o := s.Option("mode"); o != nil {
+			if o.Current() == mode {
+				return mode, firstErr
+			}
+			opts, err := c.SetConfigOption(ctx, s.SessionID, "mode", mode)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("could not set mode to %q: %w", mode, err)
+				}
+				continue
+			}
+			if len(opts) > 0 {
+				s.ConfigOptions = opts
+			}
+			return mode, firstErr
+		}
+		if s.Modes != nil && s.Modes.CurrentModeID == mode {
+			return mode, firstErr
+		}
+		if err := c.SetMode(ctx, s.SessionID, mode); err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("could not set mode %q: %w", mode, err)
+			}
+			continue
+		}
+		if s.Modes != nil {
+			s.Modes.CurrentModeID = mode
+		}
+		return mode, firstErr
 	}
+	return "", firstErr
+}
+
+// modeCandidates returns the requested candidate mode ids for policy p and the
+// subset advertised by s, both in preference order.
+func (h *handle) modeCandidates(s *acp.SessionSetup, p string) (requested, available []string) {
 	has := func(id string) bool {
 		if s.HasMode(id) {
 			return true
@@ -505,18 +651,34 @@ func (h *handle) modeFor(s *acp.SessionSetup, p string) string {
 		}
 		return false
 	}
-	if m, ok := h.a.cfg.Modes[p]; ok {
-		if has(m) {
-			return m
+	if h.a.cfg.ModesFor != nil {
+		requested, _ = h.a.cfg.ModesFor(h.spec, p)
+	} else if p != "" {
+		if m, ok := h.a.cfg.Modes[p]; ok {
+			requested = []string{m}
+		} else {
+			requested = defaultModes[p]
+			if len(requested) == 0 {
+				// Preserve error reporting for unknown policies.
+				return []string{""}, nil
+			}
 		}
+	}
+	for _, m := range requested {
+		if m != "" && has(m) {
+			available = append(available, m)
+		}
+	}
+	return requested, available
+}
+
+// modeFor picks the agent's mode for approval policy p.
+func (h *handle) modeFor(s *acp.SessionSetup, p string) string {
+	_, available := h.modeCandidates(s, p)
+	if len(available) == 0 {
 		return ""
 	}
-	for _, m := range defaultModes[p] {
-		if has(m) {
-			return m
-		}
-	}
-	return ""
+	return available[0]
 }
 
 // SetApprovalPolicy switches the session to the agent's mode for policy.
@@ -527,27 +689,57 @@ func (h *handle) SetApprovalPolicy(ctx context.Context, policy string) error {
 		h.mu.Unlock()
 		return adapter.ErrClosed
 	}
+	if h.a.cfg.ModesFor != nil {
+		if _, allow := h.a.cfg.ModesFor(h.spec, policy); !allow {
+			sb := h.spec.Sandbox
+			h.mu.Unlock()
+			if sb == "" {
+				sb = "this"
+			}
+			return fmt.Errorf("%s: cannot change approval policy on a %s session", h.a.cfg.Harness, sb)
+		}
+	}
 	c, sid, setup := h.c, h.sessionID, h.setup
 	if c == nil || setup == nil {
 		h.spec.ApprovalPolicy = policy
 		h.mu.Unlock()
 		return nil
 	}
-	mode := h.modeFor(setup, policy)
+	reqModes, available := h.modeCandidates(setup, policy)
 	useOption := setup.Option("mode") != nil
 	h.mu.Unlock()
-	if mode == "" {
+	if len(available) == 0 {
 		return fmt.Errorf("%s has no session mode for approval policy %q", h.a.cfg.Harness, policy)
 	}
+	var applied string
 	var opts []acp.ConfigOption
-	var err error
-	if useOption {
-		opts, err = c.SetConfigOption(ctx, sid, "mode", mode)
-	} else {
-		err = c.SetMode(ctx, sid, mode)
+	var firstErr error
+	for _, mode := range available {
+		var err error
+		if useOption {
+			opts, err = c.SetConfigOption(ctx, sid, "mode", mode)
+		} else {
+			err = c.SetMode(ctx, sid, mode)
+		}
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%s: setting mode %q: %w", h.a.cfg.Harness, mode, err)
+			}
+			continue
+		}
+		applied = mode
+		break
 	}
-	if err != nil {
-		return fmt.Errorf("%s: setting mode %q: %w", h.a.cfg.Harness, mode, err)
+	if applied == "" {
+		return firstErr
+	}
+	if h.a.cfg.ModesFor != nil && len(reqModes) > 0 && applied != reqModes[0] {
+		msg := fmt.Sprintf("mode %q is not available for this session; using %q", reqModes[0], applied)
+		if firstErr != nil {
+			msg = fmt.Sprintf("could not set mode %q (%v); using %q", reqModes[0], firstErr, applied)
+		}
+		h.a.cfg.Logf("%s: %s", h.a.cfg.Harness, msg)
+		h.emit(model.KindWarning, model.ErrorEvent{Message: msg})
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -555,7 +747,7 @@ func (h *handle) SetApprovalPolicy(ctx context.Context, policy string) error {
 	if len(opts) > 0 {
 		setup.ConfigOptions = opts
 	} else if setup.Modes != nil {
-		setup.Modes.CurrentModeID = mode
+		setup.Modes.CurrentModeID = applied
 	}
 	return nil
 }
@@ -645,6 +837,7 @@ func (h *handle) Deliver(ctx context.Context, in adapter.Input, mode adapter.Del
 	h.cancelling = false
 	h.tools = map[string]*toolState{}
 	h.diffs = nil
+	h.turnUsage = nil
 	h.mu.Unlock()
 
 	userItem := model.Item{TurnID: turnID, ItemID: turnID + "-user", ItemType: "userMessage",
@@ -679,6 +872,8 @@ func (h *handle) runTurn(c *acp.Client, turn *acp.Turn, turnID string, start tim
 	h.mu.Lock()
 	cancelling := h.cancelling
 	diffs := h.diffs
+	streamedUsage := h.turnUsage
+	h.turnUsage = nil
 	h.mu.Unlock()
 	if len(diffs) > 0 {
 		h.emit(model.KindTurnDiff, model.TurnDiff{TurnID: turnID, Diff: strings.Join(diffs, "")})
@@ -688,7 +883,7 @@ func (h *handle) runTurn(c *acp.Client, turn *acp.Turn, turnID string, start tim
 	case err != nil && cancelling:
 		tc.Status = "interrupted"
 	case errors.Is(err, jsonrpc.ErrClosed):
-		tc.Status, tc.Error = "failed", h.a.cfg.Harness+" exited during the turn"
+		tc.Status, tc.Error, tc.HarnessExited = "failed", h.a.cfg.Harness+" exited during the turn", true
 	case err != nil:
 		tc.Status, tc.Error = "failed", err.Error()
 		var rpcErr *jsonrpc.Error
@@ -700,16 +895,25 @@ func (h *handle) runTurn(c *acp.Client, turn *acp.Turn, turnID string, start tim
 		}
 	default:
 		tc.Status, tc.Error = mapStop(resp.StopReason)
-		h.usage(turnID, resp.Usage)
+		u := resp.Usage
+		if u == nil {
+			u = antigravityTurnUsage(resp.Meta)
+		}
+		if u == nil {
+			u = streamedUsage
+		}
+		h.usage(turnID, u)
 	}
 	if err != nil {
 		// A failed or interrupted turn used tokens too; goose's accumulated
-		// usage, when it sends it, has them.
+		// usage, or Antigravity's streamed turnUsage, has them.
 		h.mu.Lock()
 		grew := h.gooseAcc != nil && (h.gooseSent == nil || *h.gooseAcc != *h.gooseSent)
 		h.mu.Unlock()
 		if grew {
 			h.usage(turnID, nil)
+		} else if streamedUsage != nil {
+			h.usage(turnID, streamedUsage)
 		}
 	}
 	h.mu.Lock()
@@ -746,17 +950,41 @@ func mapStop(r string) (status, errText string) {
 	return "failed", "stop reason " + r
 }
 
+// antigravityTurnUsage extracts _meta.antigravity.turnUsage, which agy acp
+// 1.6+ streams in usage_update notifications (and may attach to prompt
+// responses) using the ACP Usage schema.
+func antigravityTurnUsage(meta json.RawMessage) *acp.Usage {
+	if len(meta) == 0 {
+		return nil
+	}
+	var m struct {
+		Antigravity struct {
+			TurnUsage *acp.Usage `json:"turnUsage"`
+		} `json:"antigravity"`
+	}
+	if json.Unmarshal(meta, &m) != nil || m.Antigravity.TurnUsage == nil {
+		return nil
+	}
+	u := m.Antigravity.TurnUsage
+	if u.TotalTokens == 0 && u.InputTokens == 0 && u.OutputTokens == 0 {
+		return nil
+	}
+	return u
+}
+
 // usage turns the agent's report into a Switchworks usage event. The spec
 // says the figures are cumulative for the session; some agents report
 // something else. Goose 1.55 reports its last model request (the context
 // in use), not the turn's sum; its accumulated session usage comes in its
 // _goose/unstable/session/update notification (OnGooseUpdate), which is
 // used whenever goose sends it. Without it, goose's report is taken as is
-// and a multi-request turn counts only its final request. For other
-// agents a report is taken as cumulative (the previous one subtracted)
-// only when no field shrank; otherwise it is this turn's own. Total counts
-// from this agent process only (it restarts from zero when the session is
-// reopened); the coordinator keeps the session's running sum.
+// and a multi-request turn counts only its final request. Antigravity ACP
+// Server reports per-turn usage (not cumulative across turns), so it is
+// also taken as is. For other agents a report is taken as cumulative (the
+// previous one subtracted) only when no field shrank; otherwise it is this
+// turn's own. Total counts from this agent process only (it restarts from
+// zero when the session is reopened); the coordinator keeps the session's
+// running sum.
 func (h *handle) usage(turnID string, u *acp.Usage) {
 	var rep model.Usage
 	if u != nil {
@@ -799,7 +1027,7 @@ func (h *handle) usage(turnID string, u *acp.Usage) {
 		return
 	}
 	last := rep
-	if p := h.lastRep; p != nil && !reportsLastRequest(h.agentName) {
+	if p := h.lastRep; p != nil && !reportsPerTurn(h.agentName) {
 		// A field the agent left out this time is unknown, not zero: as a
 		// cumulative report it keeps its last value, so leaving it out
 		// cannot make the report look like a reset.
@@ -857,12 +1085,13 @@ func (h *handle) OnGooseUpdate(n acp.GooseSessionNotification) {
 	}
 }
 
-// reportsLastRequest: the agent's PromptResponse usage is its last model
-// request, never cumulative (goose: build_prompt_usage copies the session's
-// current-request usage), so it must not be differenced.
-func reportsLastRequest(agentName string) bool {
+// reportsPerTurn reports whether the agent's PromptResponse usage is scoped
+// to the single prompt/request (never cumulative across turns), so it must
+// not be differenced against the previous turn: goose (last model request)
+// and Antigravity ACP Server (per-prompt total).
+func reportsPerTurn(agentName string) bool {
 	name, _, _ := strings.Cut(strings.ToLower(agentName), " ")
-	return name == "goose"
+	return name == "goose" || name == "antigravity"
 }
 
 // covers reports whether every field of a is at least b's: only then can a
@@ -975,7 +1204,11 @@ func (h *handle) OnPermission(id json.RawMessage, req acp.RequestPermissionReque
 	}
 	ts := h.toolLocked(req.ToolCall.ToolCallID, turnID)
 	ts.merge(req.ToolCall.ToolCallFields, req.ToolCall.ToolContent())
+	ts.mergeMeta(req.ToolCall.Meta)
+	ts.mergeMeta(req.Meta)
 	cl := ts.classify()
+	info := ts.info(cl)
+	reviewReason := ts.reviewReason
 	startItem := !ts.started
 	ts.started = true
 	item := ts.item()
@@ -986,17 +1219,43 @@ func (h *handle) OnPermission(id json.RawMessage, req acp.RequestPermissionReque
 	if startItem {
 		h.emit(model.KindItemStarted, item)
 	}
+	pickOption := func(kinds ...string) (string, bool) {
+		for _, kind := range kinds {
+			for _, o := range req.Options {
+				if o.Kind == kind {
+					return o.OptionID, true
+				}
+			}
+		}
+		return "", false
+	}
 	// The fleet tools are approved automatically, as for Codex: Switchworks
 	// applies its own guards to fleet operations, and an agent waiting on
 	// a person to approve fleet_reply would stall agent-to-agent traffic.
 	if m := h.spec.MCP; m != nil && cl.itemType == "mcpToolCall" && cl.server == m.Name {
-		for _, kind := range []string{acp.AllowOnce, acp.AllowAlways} {
-			for _, o := range req.Options {
-				if o.Kind == kind {
-					_ = c.Permit(id, acp.PermissionOutcome{Outcome: "selected", OptionID: o.OptionID})
-					return
-				}
+		if optID, ok := pickOption(acp.AllowOnce, acp.AllowAlways); ok {
+			_ = c.Permit(id, acp.PermissionOutcome{Outcome: "selected", OptionID: optID})
+			return
+		}
+	}
+	if h.a.cfg.PermissionCheck != nil {
+		action, reason := h.a.cfg.PermissionCheck(h.spec, info)
+		switch action {
+		case PermissionAllow:
+			if optID, ok := pickOption(acp.AllowOnce, acp.AllowAlways); ok {
+				_ = c.Permit(id, acp.PermissionOutcome{Outcome: "selected", OptionID: optID})
+				return
 			}
+		case PermissionDeny:
+			if optID, ok := pickOption(acp.RejectOnce, acp.RejectAlways); ok {
+				_ = c.Permit(id, acp.PermissionOutcome{Outcome: "selected", OptionID: optID})
+			} else {
+				_ = c.Permit(id, acp.PermissionOutcome{Outcome: "cancelled"})
+			}
+			if reason != "" {
+				h.emit(model.KindWarning, model.ErrorEvent{TurnID: turnID, Message: reason})
+			}
+			return
 		}
 	}
 	aid := ulid.New()
@@ -1005,7 +1264,7 @@ func (h *handle) OnPermission(id json.RawMessage, req acp.RequestPermissionReque
 	ar := model.ApprovalRequested{ApprovalID: aid, TurnID: turnID, ItemID: ts.itemID, Decisions: decisions, Cwd: h.spec.Cwd}
 	switch cl.itemType {
 	case "commandExecution":
-		ar.Kind, ar.Command = "command", cl.command
+		ar.Kind, ar.Command, ar.Reason = "command", cl.command, reviewReason
 	case "fileChange":
 		ar.Kind, ar.Command = "file_change", ts.title
 		quoted := make([]string, len(cl.paths))
@@ -1013,8 +1272,15 @@ func (h *handle) OnPermission(id json.RawMessage, req acp.RequestPermissionReque
 			quoted[i] = printable(p) // the model picks paths; keep them on one line
 		}
 		ar.Reason = strings.Join(quoted, ", ")
+		if reviewReason != "" {
+			if ar.Reason != "" {
+				ar.Reason += " — " + reviewReason
+			} else {
+				ar.Reason = reviewReason
+			}
+		}
 	default:
-		ar.Kind, ar.Command = "tool", ts.title
+		ar.Kind, ar.Command, ar.Reason = "tool", ts.title, reviewReason
 	}
 	if ar.Command == "" {
 		ar.Command = ts.title
@@ -1167,9 +1433,15 @@ func (h *handle) OnUpdate(n acp.SessionNotification) {
 		h.emit(model.KindItemCompleted, model.Item{TurnID: turnID, ItemID: ulid.New(), ItemType: "plan",
 			Raw: model.Marshal(map[string]any{"type": "plan", "entries": entries})})
 	case acp.UpdateUsage:
-		if u.Size != nil {
+		tu := antigravityTurnUsage(u.Meta)
+		if u.Size != nil || tu != nil {
 			h.mu.Lock()
-			h.ctxWindow = *u.Size
+			if u.Size != nil {
+				h.ctxWindow = *u.Size
+			}
+			if tu != nil {
+				h.turnUsage = tu
+			}
 			h.mu.Unlock()
 		}
 	case acp.UpdateNotice:
@@ -1245,7 +1517,11 @@ func (h *handle) flushText() {
 func (h *handle) toolLocked(id, turnID string) *toolState {
 	ts := h.tools[id]
 	if ts == nil {
-		ts = &toolState{id: id, itemID: "tool-" + id, turnID: turnID}
+		fleet := ""
+		if h.spec.MCP != nil {
+			fleet = h.spec.MCP.Name
+		}
+		ts = &toolState{id: id, itemID: "tool-" + id, turnID: turnID, fleetServer: fleet}
 		if id == "" {
 			ts.itemID = ulid.New()
 		}
