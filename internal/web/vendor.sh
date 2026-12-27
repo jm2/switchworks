@@ -17,10 +17,10 @@ pkgs=(
 	"markdown-it 14.3.2 sha512-sHHjZ5fJKlgrG4qns2YwVcdNep35h5fERrfkD2YNsb9UFk0UIHarbiTaHKVMlPuWAoiilyK8Fv/jAm11slsY7Q== dist/markdown-it.min.js markdown-it.min.js LICENSE"
 	"markdown-it-emoji 3.1.0 sha512-NhmMEH2ywduD4Nty1E8uB5NqfLhAT1VR0dyvoJyStKOqCzbZmVdn/+8wj7zpDsb/fLBikpCPsWwxqKlvMmbz4g== dist/markdown-it-emoji.min.js markdown-it-emoji.min.js LICENSE"
 	"markdown-it-footnote 4.0.0 sha512-WYJ7urf+khJYl3DqofQpYfEYkZKbmXmwxQV8c8mO/hGIhgZ1wOe7R4HLFNwqx7TjILbnC98fuyeSsin19JdFcQ== dist/markdown-it-footnote.min.js markdown-it-footnote.min.js LICENSE"
-	"dompurify 3.4.16 sha512-sqo+pNp3qRhCIpbgRi1y8Tgk27Bo2Ry7w0dC1NBeNTdZChWjz9Xb/KOoZbRP/R6pQZ80Qw8YhXw13hWWBbMRnQ== dist/purify.min.js purify.min.js LICENSE"
+	"dompurify 3.5.2 sha512-RvrJuC66vrhoj+qX7KJCM8b4831WYkav0NakRZhnAT283CIBYTfl87wAkqO6r9OPKJDoaNcMexNQRIDW94azOg== dist/purify.min.js purify.min.js LICENSE"
 	"@highlightjs/cdn-assets 11.12.0 sha512-KvOKXODaiFmId9xaq3xc5xCL66wVLUuOngDbO9B/kewbFTqdGbn2nJxNhN3H5R1cgDTVj6R8vH0zgiNDEGjpDw== highlight.min.js highlight.min.js LICENSE"
-	"katex 0.19.0 sha512-v6Tznz3zJ7u3niRCoDTsumM2+HA2XXcCu+WAacCeHD2z3p9A9Ks987o5FzfTGBN0e8A0vjEgIDvLbICrXpdw/Q== dist/katex.min.js katex.min.js LICENSE"
-	"mermaid 12.1.0 sha512-wlVCp+8eTupfCeeFvoZNNiTuHrvag0P2jz/ILgb/f/6jkVokUefOcujefi8qUe/j2asHiSePncVsz/xzzA80LQ== dist/mermaid.min.js mermaid.min.js LICENSE"
+	"katex 0.19.4 sha512-A6BFAST8DIJsneMOcyX59AYfUi7CMul1Mr37YVBLGtXNaSvhY0LBLZPffzlrLtWz2eAtV2DYrR6RkK1rvq2aXw== dist/katex.min.js katex.min.js LICENSE"
+	"mermaid 12.4.1 sha512-8uCLCSeow+N6CrNzAB54lbNFipC1DOPXZeOTeSlfvJaNUohg0A9eebmJNxs4Ik/OyEDqmF2thvyCzkwkmNnTtg== dist/mermaid.min.js mermaid.min.js LICENSE"
 )
 
 rm -rf "$out"

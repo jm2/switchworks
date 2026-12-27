@@ -110,7 +110,7 @@ Linux packages create that account and ship its unit disabled; see
 | ---------- | --------------- | ------------- | ------ | ---------- |
 | Linux | x86_64, ARM64 | ✅ | ✅ | `.deb`, `.rpm` (both architectures); Arch package (x86_64) |
 | macOS | Apple silicon | 🚧 Little real use yet | 🚧 Built from source and run in a fleet test; needs Local Network permission | `.dmg` with the menu-bar app (macOS 13 or later) |
-| Windows | x86_64 (ARM64 from source) | 🚧 | 🚧 Built from source and run in a fleet test on x86_64 and ARM64 | Per-user installer (`.exe`) |
+| Windows | x86_64, ARM64 | 🚧 | 🚧 Built from source and run in a fleet test on x86_64 and ARM64 | Per-user installers (`.exe`, x86_64 and ARM64) |
 
 ### Fedora (COPR)
 

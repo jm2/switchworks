@@ -48,6 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Go 1.27.5** — Builds use Go 1.27.5, which fixes security issues in `net/http`,
   `encoding/json`, `mime` and `mime/multipart`.
+- **Vendored web UI scripts** — Updated DOMPurify (`3.4.16` → `3.5.2`, picking up the `3.4.17`
+  and `3.5.0` XSS sanitizer fixes), Mermaid (`12.1.0` → `12.4.1`, which bundles DOMPurify `3.4.17`),
+  and KaTeX (`0.19.0` → `0.19.4`).
 
 ## [0.1.8] — 2026-12-01
 
