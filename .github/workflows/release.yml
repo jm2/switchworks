@@ -353,7 +353,7 @@ jobs:
   macos:
     name: macOS app and .dmg (aarch64)
     needs: build
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 20
     permissions:
       contents: read
