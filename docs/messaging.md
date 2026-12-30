@@ -437,7 +437,7 @@ it runs this version.
 
   | Mode | Target running a turn | Target idle |
   | --- | --- | --- |
-  | `auto` (default for `fleet_send`, `swk send`/`msg`, the web UI and the API) | into that turn (Codex `turn/steer`), seen at its next tool call | starts a turn |
+  | `auto` (default for `fleet_send`, `swk send`/`msg`, the web UI and the API) | into that turn (Codex `turn/steer`, or `agy acp` concurrent `session/prompt`), seen at its next tool call | starts a turn |
   | `queue` | waits for the turn to end, then starts the next one | starts a turn |
   | `steer` | into that turn, even if the session does not accept steering (for people, and an agent's own children) | starts a turn |
   | `interrupt` | goes to the head of the queue and cancels the turn | starts a turn |
@@ -445,10 +445,10 @@ it runs this version.
   Asks, replies, completion notices and Switchworks's notices go in mode
   `auto` too, so they reach a running turn rather than wait it out. The
   returned mode says what happened (`steer` or `queue`). Harnesses that
-  cannot steer (agy, ACP agents) queue instead, and a session spawned with
-  `accept_steer: false` (`swk spawn --no-steer`) gets `auto` messages, and
-  other agents' steers, queued: for a long build that must not be
-  distracted. Nodes before 0.1.5 take `auto` as `queue`.
+  cannot steer (headless `agy`, Goose, and other ACP agents) queue instead,
+  and a session spawned with `accept_steer: false` (`swk spawn --no-steer`)
+  gets `auto` messages, and other agents' steers, queued: for a long build
+  that must not be distracted. Nodes before 0.1.5 take `auto` as `queue`.
 - Messages that arrive while a steer is being delivered go in together, as
   one steer input, each with its own header.
 - A person's message sent in mode `auto` (the web UI's Now) into a running turn waits in the session's

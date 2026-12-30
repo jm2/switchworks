@@ -268,7 +268,7 @@ func TestAgyACPFlow(t *testing.T) {
 	if sv.NativeRef == nil || sv.NativeRef.Harness != "agy" {
 		t.Fatalf("native ref %+v", sv.NativeRef)
 	}
-	if !sv.Caps.Approve || !sv.Caps.Images || !sv.Caps.Policy || !sv.Caps.Interrupt {
+	if !sv.Caps.Steer || !sv.Caps.Approve || !sv.Caps.Images || !sv.Caps.Policy || !sv.Caps.Interrupt {
 		t.Fatalf("unexpected caps %+v", sv.Caps)
 	}
 
@@ -324,7 +324,26 @@ func TestAgyACPFlow(t *testing.T) {
 	i = w.waitFor(t, "eager mcp turn done", i, turnEnded("completed"))
 	waitStatus(t, c, sess.ID, model.StatusIdle)
 
-	// Approval round-trip (with agy autoReview reason) through the coordinator.
+	// Mid-turn steering via concurrent session/prompt: steers into the running
+	// turn without cancelling it and completes as one Switchworks turn.
+	if _, err := c.Send(ctx, sess.ID, "SLOW", "queue", ""); err != nil {
+		t.Fatal(err)
+	}
+	i = w.waitFor(t, "slow turn started", i, kind(model.KindItemDelta))
+	sr, err := c.Send(ctx, sess.ID, "focus on tests", "steer", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sr.Mode != model.ModeSteer {
+		t.Fatalf("steer send mode=%q, want %q", sr.Mode, model.ModeSteer)
+	}
+	i = w.waitFor(t, "steered reply", i, agentSaid("steered: focus on tests"))
+	i = w.waitFor(t, "steered turn done", i, turnEnded("completed"))
+	waitStatus(t, c, sess.ID, model.StatusIdle)
+
+	// Approval round-trip (with agy autoReview reason) through the coordinator;
+	// a steer sent while waiting for approval falls back cleanly to queueing
+	// and runs as the next turn after the approval is answered.
 	if _, err := c.Send(ctx, sess.ID, "AUTOREVIEW", "queue", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -337,11 +356,20 @@ func TestAgyACPFlow(t *testing.T) {
 		t.Fatalf("approval request %+v", req)
 	}
 	waitStatus(t, c, sess.ID, model.StatusWaitingApproval)
+	fb, err := c.Send(ctx, sess.ID, "after approval", "steer", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fb.Mode != model.ModeQueue {
+		t.Fatalf("steer during approval mode=%q, want %q", fb.Mode, model.ModeQueue)
+	}
 	if err := c.Approve(ctx, sess.ID, req.ApprovalID, "accept"); err != nil {
 		t.Fatal(err)
 	}
 	i = w.waitFor(t, "approved reply", j, agentSaid("approved allow_once"))
 	i = w.waitFor(t, "approval turn done", i, turnEnded("completed"))
+	i = w.waitFor(t, "queued fallback reply", i, agentSaid("echo: after approval"))
+	i = w.waitFor(t, "queued fallback turn done", i, turnEnded("completed"))
 	waitStatus(t, c, sess.ID, model.StatusIdle)
 
 	// Image attachment delivered as an ACP image content block.

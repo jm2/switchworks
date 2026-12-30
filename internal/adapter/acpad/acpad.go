@@ -15,8 +15,10 @@
 // The fleet tools are attached per session through session/new's
 // mcpServers, the same way Codex gets them.
 //
-// ACP has no mid-turn steering, so Steer is not offered; the node then
-// queues messages for the next turn.
+// Standard ACP has no separate steer method, so Steer is off by default and
+// the node queues messages for the next turn. Agents that accept a second
+// concurrent session/prompt on an active session (such as agy acp 1.5.0+)
+// opt in with Config.SteerWithPrompt.
 package acpad
 
 import (
@@ -80,6 +82,11 @@ type Config struct {
 	// ConfigOptions are extra session/set_config_option values applied at
 	// start and reopen (e.g. {"thought_level": "High"}).
 	ConfigOptions map[string]string
+
+	// SteerWithPrompt enables mid-turn steering (Caps.Steer) by sending a
+	// second concurrent session/prompt on the active session while a turn
+	// is already running (as supported by agy acp 1.5.0+).
+	SteerWithPrompt bool
 
 	// ArgsFor, if set, returns the argv, environment overrides, and any
 	// startup warnings for one session's agent process, replacing Args
@@ -154,6 +161,11 @@ var defaultModes = map[string][]string{
 // cancelGrace is how long an agent may take to honor session/cancel before
 // it is killed (and the session reopened).
 var cancelGrace = 20 * time.Second
+
+// steerRejectWindow is how long DeliverSteer waits for an immediate RPC
+// rejection (for example agy acp's -32603 while paused on a permission or
+// question) before treating the concurrent session/prompt as accepted.
+var steerRejectWindow = 50 * time.Millisecond
 
 // Adapter runs ACP sessions.
 type Adapter struct {
@@ -269,29 +281,49 @@ type pendingPerm struct {
 	byDecided map[string]string // decision name -> optionId
 }
 
+// turnTrack tracks one Switchworks turn, which may span multiple overlapping
+// ACP session/prompt RPCs when Config.SteerWithPrompt is enabled.
+type turnTrack struct {
+	id         string
+	start      time.Time
+	started    bool // initial session/prompt has been written to the wire
+	inFlight   int
+	steerSeq   int
+	cancelling bool
+	ending     bool // finalization started; no new steers may attach
+
+	hasResult     bool
+	anyOK         bool
+	status        string
+	errText       string
+	harnessExited bool
+	promptUsages  []*acp.Usage
+}
+
 type handle struct {
 	a    *Adapter
 	spec adapter.StartSpec
 	sink adapter.Sink
 
-	mu         sync.Mutex
-	c          *acp.Client
-	sessionID  string
-	modelName  string
-	provider   string
-	status     string
-	turnID     string // active turn
-	cancelling bool
-	replaying  bool
-	closed     bool
-	approvals  map[string]*pendingPerm
-	tools      map[string]*toolState // by toolCallId, for the active turn
-	msg        *textItem             // agent message being streamed
-	thought    *textItem             // reasoning being streamed
-	diffs      []string              // unified diffs of this turn's edits
-	ctxWindow  int64
-	lastRep    *model.Usage // last usage the agent reported
-	total      model.Usage
+	mu           sync.Mutex
+	c            *acp.Client
+	sessionID    string
+	modelName    string
+	provider     string
+	status       string
+	turn         *turnTrack // active turn
+	replaying    bool
+	closed       bool
+	approvals    map[string]*pendingPerm
+	tools        map[string]*toolState // by toolCallId, for the active turn
+	msg          *textItem             // agent message being streamed
+	thought      *textItem             // reasoning being streamed
+	diffs        []string              // unified diffs of this turn's edits
+	steerHolding int                   // steers waiting in steerRejectWindow
+	heldUpdates  []acp.SessionNotification
+	ctxWindow    int64
+	lastRep      *model.Usage // last usage the agent reported
+	total        model.Usage
 	// gooseAcc is goose's accumulated session usage from its custom
 	// usage_update, and gooseSent the figure the last usage event was
 	// based on (or the first one seen, if none was sent yet).
@@ -307,6 +339,13 @@ type handle struct {
 	// setup is the agent's session setup (its modes and config options),
 	// for SetApprovalPolicy.
 	setup *acp.SessionSetup
+}
+
+func (h *handle) turnIDLocked() string {
+	if h.turn == nil {
+		return ""
+	}
+	return h.turn.id
 }
 
 type textItem struct {
@@ -332,7 +371,15 @@ func (h *handle) Caps() model.Caps {
 		_, allow := h.a.cfg.ModesFor(h.spec, h.spec.ApprovalPolicy)
 		policy = allow
 	}
-	return model.Caps{Message: true, Interrupt: true, Stop: true, Approve: true, Images: h.images, Policy: policy}
+	return model.Caps{
+		Message:   true,
+		Steer:     h.a.cfg.SteerWithPrompt,
+		Interrupt: true,
+		Stop:      true,
+		Approve:   true,
+		Images:    h.images,
+		Policy:    policy,
+	}
 }
 
 func (h *handle) Status() string {
@@ -806,9 +853,83 @@ func (h *handle) client() (*acp.Client, string, error) {
 	return h.c, h.sessionID, nil
 }
 
-// Deliver starts a turn. ACP has no steering.
+func imageBlocks(images []model.Attachment) []acp.ContentBlock {
+	if len(images) == 0 {
+		return nil
+	}
+	blocks := make([]acp.ContentBlock, 0, len(images))
+	for _, im := range images {
+		blocks = append(blocks, acp.ContentBlock{
+			Type:     "image",
+			Data:     base64.StdEncoding.EncodeToString(im.Data),
+			MimeType: im.MIME,
+		})
+	}
+	return blocks
+}
+
+// Deliver starts a turn, or steers an active turn when Config.SteerWithPrompt
+// is enabled.
 func (h *handle) Deliver(ctx context.Context, in adapter.Input, mode adapter.DeliveryMode) error {
 	if mode == adapter.DeliverSteer {
+		return h.deliverSteer(ctx, in)
+	}
+	if err := proc.CheckPinned(h.spec.CwdRoot, h.spec.Cwd); err != nil {
+		return err
+	}
+	c, sid, err := h.client()
+	if err != nil {
+		return err
+	}
+	h.mu.Lock()
+	if len(in.Images) > 0 && !h.images {
+		name := h.agentName
+		h.mu.Unlock()
+		if name == "" {
+			name = h.a.cfg.Harness
+		}
+		return fmt.Errorf("%w: %s does not advertise image prompts (promptCapabilities.image) in its ACP initialize response",
+			adapter.ErrNoImages, name)
+	}
+	if h.turn != nil {
+		h.mu.Unlock()
+		return adapter.ErrBusy
+	}
+	t := &turnTrack{id: ulid.New(), start: time.Now(), inFlight: 1}
+	h.turn = t
+	h.tools = map[string]*toolState{}
+	h.diffs = nil
+	h.turnUsage = nil
+	h.mu.Unlock()
+
+	userItem := model.Item{TurnID: t.id, ItemID: t.id + "-user", ItemType: "userMessage",
+		Raw: model.Marshal(map[string]any{"type": "userMessage", "content": adapter.UserContent(in)})}
+	blocks := imageBlocks(in.Images)
+	h.emit(model.KindTurnStarted, model.TurnStarted{TurnID: t.id})
+	h.emit(model.KindItemStarted, userItem)
+	h.emit(model.KindItemCompleted, userItem)
+	h.setStatus(model.StatusActive, "")
+	turn, err := c.Prompt(sid, in.Text, blocks...)
+	if err != nil {
+		h.mu.Lock()
+		if h.turn == t {
+			h.turn = nil
+		}
+		h.mu.Unlock()
+		h.emit(model.KindTurnCompleted, model.TurnCompleted{TurnID: t.id, Status: "failed", Error: "send prompt: " + err.Error()})
+		return fmt.Errorf("%s: %w", h.a.cfg.Harness, err) // the node keeps the message queued
+	}
+	h.mu.Lock()
+	t.started = true
+	h.mu.Unlock()
+	go h.runPrompt(c, t, turn, false)
+	return nil
+}
+
+// deliverSteer steers a running turn by sending a second concurrent
+// session/prompt on the same session (as supported by agy acp 1.5.0+).
+func (h *handle) deliverSteer(ctx context.Context, in adapter.Input) error {
+	if !h.a.cfg.SteerWithPrompt {
 		return adapter.ErrNotSupported
 	}
 	if err := proc.CheckPinned(h.spec.CwdRoot, h.spec.Cwd); err != nil {
@@ -828,97 +949,310 @@ func (h *handle) Deliver(ctx context.Context, in adapter.Input, mode adapter.Del
 		return fmt.Errorf("%w: %s does not advertise image prompts (promptCapabilities.image) in its ACP initialize response",
 			adapter.ErrNoImages, name)
 	}
-	if h.turnID != "" {
+	t := h.turn
+	if t == nil || !t.started || t.cancelling || t.ending {
 		h.mu.Unlock()
-		return adapter.ErrBusy
+		return adapter.ErrNotActive
 	}
-	turnID := ulid.New()
-	h.turnID = turnID
-	h.cancelling = false
-	h.tools = map[string]*toolState{}
-	h.diffs = nil
-	h.turnUsage = nil
+	// agy acp rejects concurrent prompts while paused on a permission or
+	// question; return ErrBusy up front so the node queues cleanly without
+	// disturbing the pending approval prompt.
+	if len(h.approvals) > 0 || h.status == model.StatusWaitingApproval {
+		h.mu.Unlock()
+		return fmt.Errorf("%w: %s is waiting for an approval", adapter.ErrBusy, h.a.cfg.Harness)
+	}
+	t.inFlight++
+	h.steerHolding++
 	h.mu.Unlock()
 
-	userItem := model.Item{TurnID: turnID, ItemID: turnID + "-user", ItemType: "userMessage",
-		Raw: model.Marshal(map[string]any{"type": "userMessage", "content": adapter.UserContent(in)})}
-	blocks := make([]acp.ContentBlock, 0, len(in.Images))
-	for _, im := range in.Images {
-		blocks = append(blocks, acp.ContentBlock{Type: "image", Data: base64.StdEncoding.EncodeToString(im.Data), MimeType: im.MIME})
-	}
-	start := time.Now()
-	h.emit(model.KindTurnStarted, model.TurnStarted{TurnID: turnID})
-	h.emit(model.KindItemStarted, userItem)
-	h.emit(model.KindItemCompleted, userItem)
-	h.setStatus(model.StatusActive, "")
-	turn, err := c.Prompt(sid, in.Text, blocks...)
+	steerTurn, err := c.Prompt(sid, in.Text, imageBlocks(in.Images)...)
 	if err != nil {
-		h.mu.Lock()
-		h.turnID = ""
-		h.mu.Unlock()
-		h.emit(model.KindTurnCompleted, model.TurnCompleted{TurnID: turnID, Status: "failed", Error: "send prompt: " + err.Error()})
-		return fmt.Errorf("%s: %w", h.a.cfg.Harness, err) // the node keeps the message queued
+		h.releaseSteerHold()
+		h.dropSteer(c, t)
+		return fmt.Errorf("%s: %w", h.a.cfg.Harness, err)
 	}
-	go h.runTurn(c, turn, turnID, start)
-	return nil
+
+	type promptResult struct {
+		resp *acp.PromptResponse
+		err  error
+	}
+	resCh := make(chan promptResult, 1)
+	go func() {
+		resp, err := steerTurn.Wait(context.Background())
+		resCh <- promptResult{resp: resp, err: err}
+	}()
+
+	timer := time.NewTimer(steerRejectWindow)
+	defer timer.Stop()
+	select {
+	case r := <-resCh:
+		if r.err != nil {
+			h.releaseSteerHold()
+			cancelling := h.dropSteer(c, t)
+			if cancelling {
+				return adapter.ErrNotActive
+			}
+			return fmt.Errorf("%s: %w", h.a.cfg.Harness, r.err)
+		}
+		h.emitSteerItem(t, in)
+		h.releaseSteerHold()
+		go h.finishPrompt(c, t, r.resp, nil, true)
+		return nil
+	case <-timer.C:
+		h.emitSteerItem(t, in)
+		h.releaseSteerHold()
+		go func() {
+			r := <-resCh
+			h.finishPrompt(c, t, r.resp, r.err, true)
+		}()
+		return nil
+	case <-ctx.Done():
+		// The prompt is already on the wire and was not rejected: record it
+		// on the turn and track its completion, while returning ctx.Err() so
+		// the node treats delivery as unknown instead of sending it twice.
+		h.emitSteerItem(t, in)
+		h.releaseSteerHold()
+		go func() {
+			r := <-resCh
+			h.finishPrompt(c, t, r.resp, r.err, true)
+		}()
+		return ctx.Err()
+	}
 }
 
-func (h *handle) runTurn(c *acp.Client, turn *acp.Turn, turnID string, start time.Time) {
-	resp, err := turn.Wait(context.Background())
+// flushPreSteerHeld processes leading held updates that continue an
+// already-streaming message or thought (matching messageId) so the steered
+// userMessage does not split an in-flight sentence mid-word.
+func (h *handle) flushPreSteerHeld() {
+	for {
+		h.mu.Lock()
+		if len(h.heldUpdates) == 0 {
+			h.mu.Unlock()
+			return
+		}
+		var msgID, thoughtID string
+		if h.msg != nil {
+			msgID = h.msg.acpID
+		}
+		if h.thought != nil {
+			thoughtID = h.thought.acpID
+		}
+		if msgID == "" && thoughtID == "" {
+			h.mu.Unlock()
+			return
+		}
+		var u acp.Update
+		if json.Unmarshal(h.heldUpdates[0].Update, &u) != nil {
+			h.mu.Unlock()
+			return
+		}
+		match := (u.SessionUpdate == acp.UpdateAgentMessageChunk && msgID != "" && u.MessageID == msgID) ||
+			(u.SessionUpdate == acp.UpdateAgentThoughtChunk && thoughtID != "" && u.MessageID == thoughtID)
+		if !match {
+			h.mu.Unlock()
+			return
+		}
+		n := h.heldUpdates[0]
+		h.heldUpdates = h.heldUpdates[1:]
+		h.mu.Unlock()
+		h.processUpdate(n)
+	}
+}
+
+// emitSteerItem flushes any pre-steer streamed text and records the steered
+// userMessage item on the active turn.
+func (h *handle) emitSteerItem(t *turnTrack, in adapter.Input) {
+	h.flushPreSteerHeld()
 	h.flushText()
-	h.finishTools(turnID)
-	h.clearApprovals(c, "cleared")
+	h.mu.Lock()
+	t.steerSeq++
+	seq := t.steerSeq
+	h.mu.Unlock()
+	item := model.Item{
+		TurnID:   t.id,
+		ItemID:   fmt.Sprintf("%s-steer-%d", t.id, seq),
+		ItemType: "userMessage",
+		Raw:      model.Marshal(map[string]any{"type": "userMessage", "content": adapter.UserContent(in)}),
+	}
+	h.emit(model.KindItemStarted, item)
+	h.emit(model.KindItemCompleted, item)
+}
+
+// releaseSteerHold releases one steer's update hold and, when no other steer
+// is still inside steerRejectWindow, drains buffered session/update events in
+// arrival order before returning.
+func (h *handle) releaseSteerHold() {
+	for {
+		h.mu.Lock()
+		if h.steerHolding > 1 {
+			h.steerHolding--
+			h.mu.Unlock()
+			return
+		}
+		if len(h.heldUpdates) == 0 {
+			if h.steerHolding > 0 {
+				h.steerHolding--
+			}
+			h.mu.Unlock()
+			return
+		}
+		batch := h.heldUpdates
+		h.heldUpdates = nil
+		h.mu.Unlock()
+		for _, n := range batch {
+			h.processUpdate(n)
+		}
+	}
+}
+
+// dropSteer releases the slot reserved for a rejected steer without tainting
+// the active turn's status. If the initial prompt already finished while the
+// steer was being rejected, it finalizes the turn now.
+func (h *handle) dropSteer(c *acp.Client, t *turnTrack) bool {
+	h.mu.Lock()
+	cancelling := t.cancelling
+	t.inFlight--
+	done := t.inFlight == 0 && !t.ending
+	if done {
+		t.ending = true
+	}
+	h.mu.Unlock()
+	if done {
+		h.finalizeTurn(c, t)
+	}
+	return cancelling
+}
+
+func (h *handle) runPrompt(c *acp.Client, t *turnTrack, turn *acp.Turn, isSteer bool) {
+	resp, err := turn.Wait(context.Background())
+	h.finishPrompt(c, t, resp, err, isSteer)
+}
+
+func (h *handle) finishPrompt(c *acp.Client, t *turnTrack, resp *acp.PromptResponse, err error, isSteer bool) {
+	if err != nil && isSteer && isSteerWaitErr(err) {
+		h.mu.Lock()
+		keepGoing := t.inFlight > 1 || t.hasResult
+		if keepGoing {
+			t.inFlight--
+			done := t.inFlight == 0 && !t.ending
+			if done {
+				t.ending = true
+			}
+			h.mu.Unlock()
+			h.emit(model.KindWarning, model.ErrorEvent{
+				TurnID:  t.id,
+				Message: "steered message was rejected while waiting for an approval or question: " + formatPromptErr(err),
+			})
+			if done {
+				h.finalizeTurn(c, t)
+			}
+			return
+		}
+		h.mu.Unlock()
+	}
+
+	var status, errText string
+	var harnessExited bool
+	var u *acp.Usage
 
 	h.mu.Lock()
-	cancelling := h.cancelling
-	diffs := h.diffs
-	streamedUsage := h.turnUsage
-	h.turnUsage = nil
-	h.mu.Unlock()
-	if len(diffs) > 0 {
-		h.emit(model.KindTurnDiff, model.TurnDiff{TurnID: turnID, Diff: strings.Join(diffs, "")})
-	}
-	tc := model.TurnCompleted{TurnID: turnID, DurationMs: time.Since(start).Milliseconds()}
+	cancelling := t.cancelling
 	switch {
 	case err != nil && cancelling:
-		tc.Status = "interrupted"
+		status = "interrupted"
 	case errors.Is(err, jsonrpc.ErrClosed):
-		tc.Status, tc.Error, tc.HarnessExited = "failed", h.a.cfg.Harness+" exited during the turn", true
+		status, errText, harnessExited = "failed", h.a.cfg.Harness+" exited during the turn", true
 	case err != nil:
-		tc.Status, tc.Error = "failed", err.Error()
-		var rpcErr *jsonrpc.Error
-		if errors.As(err, &rpcErr) {
-			tc.Error = rpcErr.Message
-			if d := errData(rpcErr.Data); d != "" {
-				tc.Error += ": " + d
-			}
-		}
-	default:
-		tc.Status, tc.Error = mapStop(resp.StopReason)
-		u := resp.Usage
+		status, errText = "failed", formatPromptErr(err)
+	case resp != nil:
+		t.anyOK = true
+		status, errText = mapStop(resp.StopReason)
+		u = resp.Usage
 		if u == nil {
 			u = antigravityTurnUsage(resp.Meta)
 		}
-		if u == nil {
-			u = streamedUsage
-		}
-		h.usage(turnID, u)
+	default:
+		t.anyOK = true
+		status = "completed"
 	}
-	if err != nil {
+
+	if !t.hasResult || statusRank(status) > statusRank(t.status) {
+		t.hasResult = true
+		t.status = status
+		t.errText = errText
+		t.harnessExited = harnessExited
+	} else if status == "failed" && harnessExited && !t.harnessExited {
+		t.harnessExited = true
+		if t.errText == "" {
+			t.errText = errText
+		}
+	}
+	if u != nil {
+		t.promptUsages = append(t.promptUsages, cloneACPUsage(u))
+	}
+	t.inFlight--
+	done := t.inFlight == 0 && !t.ending
+	if done {
+		t.ending = true
+	}
+	h.mu.Unlock()
+	if done {
+		h.finalizeTurn(c, t)
+	}
+}
+
+func (h *handle) finalizeTurn(c *acp.Client, t *turnTrack) {
+	h.flushText()
+	h.finishTools(t.id)
+	h.clearApprovals(c, "cleared")
+
+	h.mu.Lock()
+	diffs := h.diffs
+	h.diffs = nil
+	streamedUsage := h.turnUsage
+	h.turnUsage = nil
+	status := t.status
+	errText := t.errText
+	harnessExited := t.harnessExited
+	anyOK := t.anyOK
+	promptUsages := t.promptUsages
+	t.promptUsages = nil
+	h.mu.Unlock()
+
+	if status == "" {
+		status = "completed"
+	}
+	if len(diffs) > 0 {
+		h.emit(model.KindTurnDiff, model.TurnDiff{TurnID: t.id, Diff: strings.Join(diffs, "")})
+	}
+	tc := model.TurnCompleted{
+		TurnID:        t.id,
+		Status:        status,
+		Error:         errText,
+		HarnessExited: harnessExited,
+		DurationMs:    time.Since(t.start).Milliseconds(),
+	}
+	usage := resolveTurnUsage(promptUsages, streamedUsage)
+	switch {
+	case usage != nil:
+		h.usage(t.id, usage)
+	case anyOK:
+		h.usage(t.id, streamedUsage)
+	default:
 		// A failed or interrupted turn used tokens too; goose's accumulated
 		// usage, or Antigravity's streamed turnUsage, has them.
 		h.mu.Lock()
 		grew := h.gooseAcc != nil && (h.gooseSent == nil || *h.gooseAcc != *h.gooseSent)
 		h.mu.Unlock()
 		if grew {
-			h.usage(turnID, nil)
+			h.usage(t.id, nil)
 		} else if streamedUsage != nil {
-			h.usage(turnID, streamedUsage)
+			h.usage(t.id, streamedUsage)
 		}
 	}
 	h.mu.Lock()
-	if h.turnID == turnID {
-		h.turnID = ""
+	if h.turn == t {
+		h.turn = nil
 	}
 	closed := h.closed
 	h.mu.Unlock()
@@ -932,6 +1266,164 @@ func (h *handle) runTurn(c *acp.Client, turn *acp.Turn, turnID string, start tim
 	if !closed && alive {
 		h.setStatus(model.StatusIdle, "")
 	}
+}
+
+func formatPromptErr(err error) string {
+	var rpcErr *jsonrpc.Error
+	if errors.As(err, &rpcErr) {
+		msg := rpcErr.Message
+		if d := errData(rpcErr.Data); d != "" {
+			msg += ": " + d
+		}
+		return msg
+	}
+	return err.Error()
+}
+
+// isSteerWaitErr reports whether err is agy acp's rejection of a concurrent
+// prompt while the running prompt is paused on a permission or question.
+func isSteerWaitErr(err error) bool {
+	var rpcErr *jsonrpc.Error
+	if !errors.As(err, &rpcErr) {
+		return false
+	}
+	msg := strings.ToLower(rpcErr.Message)
+	return strings.Contains(msg, "waiting for a permission") ||
+		strings.Contains(msg, "waiting for a question") ||
+		(strings.Contains(msg, "can't add this prompt") && strings.Contains(msg, "waiting"))
+}
+
+func statusRank(s string) int {
+	switch s {
+	case "failed":
+		return 3
+	case "interrupted":
+		return 2
+	case "completed":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func cloneACPUsage(u *acp.Usage) *acp.Usage {
+	if u == nil {
+		return nil
+	}
+	cp := *u
+	if u.ThoughtTokens != nil {
+		v := *u.ThoughtTokens
+		cp.ThoughtTokens = &v
+	}
+	if u.CachedReadTokens != nil {
+		v := *u.CachedReadTokens
+		cp.CachedReadTokens = &v
+	}
+	return &cp
+}
+
+func sameInt64Ptr(a, b *int64) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func sameACPUsage(a, b *acp.Usage) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.TotalTokens == b.TotalTokens && a.InputTokens == b.InputTokens && a.OutputTokens == b.OutputTokens &&
+		sameInt64Ptr(a.ThoughtTokens, b.ThoughtTokens) && sameInt64Ptr(a.CachedReadTokens, b.CachedReadTokens)
+}
+
+func acpToModelUsage(u *acp.Usage) model.Usage {
+	if u == nil {
+		return model.Usage{}
+	}
+	rep := model.Usage{InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, TotalTokens: u.TotalTokens}
+	if u.CachedReadTokens != nil {
+		rep.CachedInputTokens = *u.CachedReadTokens
+	}
+	if u.ThoughtTokens != nil {
+		rep.ReasoningTokens = *u.ThoughtTokens
+	}
+	if rep.TotalTokens == 0 {
+		rep.TotalTokens = rep.InputTokens + rep.OutputTokens
+	}
+	return rep
+}
+
+func addInt64Ptr(a, b *int64) *int64 {
+	if a == nil && b == nil {
+		return nil
+	}
+	var sum int64
+	if a != nil {
+		sum += *a
+	}
+	if b != nil {
+		sum += *b
+	}
+	return &sum
+}
+
+func addACPUsage(a, b *acp.Usage) *acp.Usage {
+	if a == nil {
+		return cloneACPUsage(b)
+	}
+	if b == nil {
+		return cloneACPUsage(a)
+	}
+	return &acp.Usage{
+		TotalTokens:      a.TotalTokens + b.TotalTokens,
+		InputTokens:      a.InputTokens + b.InputTokens,
+		OutputTokens:     a.OutputTokens + b.OutputTokens,
+		ThoughtTokens:    addInt64Ptr(a.ThoughtTokens, b.ThoughtTokens),
+		CachedReadTokens: addInt64Ptr(a.CachedReadTokens, b.CachedReadTokens),
+	}
+}
+
+// resolveTurnUsage combines usage reports from overlapping session/prompt RPCs
+// within one steered turn once all prompts and updates have settled, avoiding
+// double-counting duplicate or cumulative turnUsage reports.
+func resolveTurnUsage(reports []*acp.Usage, streamed *acp.Usage) *acp.Usage {
+	if streamed != nil && len(reports) > 0 {
+		sm := acpToModelUsage(streamed)
+		allCovered := true
+		for _, r := range reports {
+			if r != nil && !covers(sm, acpToModelUsage(r)) {
+				allCovered = false
+				break
+			}
+		}
+		if allCovered {
+			return cloneACPUsage(streamed)
+		}
+	}
+	var total *acp.Usage
+	var seen []*acp.Usage
+	for _, r := range reports {
+		if r == nil {
+			continue
+		}
+		dup := false
+		for _, s := range seen {
+			if sameACPUsage(s, r) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		seen = append(seen, r)
+		total = addACPUsage(total, r)
+	}
+	return total
 }
 
 func mapStop(r string) (status, errText string) {
@@ -988,16 +1480,7 @@ func antigravityTurnUsage(meta json.RawMessage) *acp.Usage {
 func (h *handle) usage(turnID string, u *acp.Usage) {
 	var rep model.Usage
 	if u != nil {
-		rep = model.Usage{InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, TotalTokens: u.TotalTokens}
-		if u.CachedReadTokens != nil {
-			rep.CachedInputTokens = *u.CachedReadTokens
-		}
-		if u.ThoughtTokens != nil {
-			rep.ReasoningTokens = *u.ThoughtTokens
-		}
-		if rep.TotalTokens == 0 {
-			rep.TotalTokens = rep.InputTokens + rep.OutputTokens
-		}
+		rep = acpToModelUsage(u)
 	}
 	h.mu.Lock()
 	// goose may leave the prompt response's usage out; its accumulated
@@ -1111,12 +1594,14 @@ func (h *handle) Interrupt(ctx context.Context) error {
 		return err
 	}
 	h.mu.Lock()
-	turnID := h.turnID
-	if turnID != "" {
-		h.cancelling = true
+	t := h.turn
+	if t != nil && !t.ending {
+		t.cancelling = true
+	} else {
+		t = nil
 	}
 	h.mu.Unlock()
-	if turnID == "" {
+	if t == nil {
 		return adapter.ErrNotActive
 	}
 	h.clearApprovals(c, "cancel")
@@ -1127,7 +1612,7 @@ func (h *handle) Interrupt(ctx context.Context) error {
 	go func() {
 		time.Sleep(grace)
 		h.mu.Lock()
-		stuck := h.turnID == turnID && h.c == c
+		stuck := h.turn == t && h.c == c
 		h.mu.Unlock()
 		if stuck {
 			h.a.cfg.Logf("%s: session %s ignored session/cancel; restarting the agent", h.a.cfg.Harness, sid)
@@ -1153,8 +1638,10 @@ func (h *handle) shutdown(stop bool) {
 		return
 	}
 	h.closed = true
-	c, sid, active := h.c, h.sessionID, h.turnID != ""
-	h.cancelling = true
+	c, sid, active := h.c, h.sessionID, h.turn != nil
+	if h.turn != nil {
+		h.turn.cancelling = true
+	}
 	h.mu.Unlock()
 	if c != nil {
 		h.clearApprovals(c, "cancel")
@@ -1191,8 +1678,8 @@ const DecisionCancel = "cancel"
 func (h *handle) OnPermission(id json.RawMessage, req acp.RequestPermissionRequest) {
 	h.mu.Lock()
 	c := h.c
-	turnID := h.turnID
-	if turnID == "" || h.cancelling {
+	t := h.turn
+	if t == nil || t.cancelling || t.ending {
 		// No turn to ask for (it ended, or is being cancelled and its
 		// prompts were already answered): nobody would see this request,
 		// and the agent would wait on it, so answer it now.
@@ -1202,6 +1689,7 @@ func (h *handle) OnPermission(id json.RawMessage, req acp.RequestPermissionReque
 		}
 		return
 	}
+	turnID := t.id
 	ts := h.toolLocked(req.ToolCall.ToolCallID, turnID)
 	ts.merge(req.ToolCall.ToolCallFields, req.ToolCall.ToolContent())
 	ts.mergeMeta(req.ToolCall.Meta)
@@ -1286,7 +1774,7 @@ func (h *handle) OnPermission(id json.RawMessage, req acp.RequestPermissionReque
 		ar.Command = ts.title
 	}
 	h.mu.Lock()
-	if h.turnID != turnID || h.cancelling {
+	if h.turn != t || t.cancelling || t.ending {
 		// The turn ended or was cancelled meanwhile, and its prompts
 		// were answered without this one.
 		h.mu.Unlock()
@@ -1350,8 +1838,8 @@ func (h *handle) Resolve(ctx context.Context, approvalID, decision string) error
 		return fmt.Errorf("decision %q not offered for this prompt (offered: %v, cancel)", decision, offered)
 	}
 	delete(h.approvals, approvalID)
-	if decision == DecisionCancel {
-		h.cancelling = true
+	if decision == DecisionCancel && h.turn != nil && h.turn.id == p.turnID {
+		h.turn.cancelling = true
 	}
 	h.mu.Unlock()
 
@@ -1370,8 +1858,8 @@ func (h *handle) Resolve(ctx context.Context, approvalID, decision string) error
 	// one lock: a turn that has ended meanwhile has set idle, which stays.
 	// A cancelled turn stays waiting until it ends.
 	h.mu.Lock()
-	resume := decision != DecisionCancel && len(h.approvals) == 0 && h.turnID != "" &&
-		!h.cancelling && h.status == model.StatusWaitingApproval
+	resume := decision != DecisionCancel && len(h.approvals) == 0 && h.turn != nil &&
+		!h.turn.cancelling && !h.turn.ending && h.status == model.StatusWaitingApproval
 	if resume {
 		h.status = model.StatusActive
 	}
@@ -1404,6 +1892,21 @@ func (h *handle) clearApprovals(c *acp.Client, decision string) {
 // --- session/update ---
 
 func (h *handle) OnUpdate(n acp.SessionNotification) {
+	h.mu.Lock()
+	if h.replaying {
+		h.mu.Unlock()
+		return
+	}
+	if h.steerHolding > 0 {
+		h.heldUpdates = append(h.heldUpdates, n)
+		h.mu.Unlock()
+		return
+	}
+	h.mu.Unlock()
+	h.processUpdate(n)
+}
+
+func (h *handle) processUpdate(n acp.SessionNotification) {
 	var u acp.Update
 	if err := json.Unmarshal(n.Update, &u); err != nil {
 		return
@@ -1413,7 +1916,7 @@ func (h *handle) OnUpdate(n acp.SessionNotification) {
 		h.mu.Unlock()
 		return
 	}
-	turnID := h.turnID
+	turnID := h.turnIDLocked()
 	h.mu.Unlock()
 
 	switch u.SessionUpdate {

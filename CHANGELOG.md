@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Mid-turn steering on `agy acp`** — `agy` sessions running over ACP (`agy 1.5+`) now advertise
+  `Caps.Steer: true` and steer running turns by sending a second concurrent `session/prompt`
+  (including text and image attachments) through `acpad`'s opt-in `SteerWithPrompt` support.
+  Overlapping prompt RPCs stay grouped into one Switchworks turn until all in-flight prompts
+  settle, deduplicating cumulative `turnUsage` reports and cancelling all overlapping prompts
+  together on `Interrupt`. Because `agy acp` rejects concurrent prompts while waiting for a
+  permission or elicitation answer (`-32603`), steers arriving during an open approval prompt (or
+  catching a synchronous `-32603` race) fall back cleanly to queueing without disturbing the
+  pending approval. Goose, generic ACP agents, and headless `agy` continue to queue messages for
+  the next turn.
+
 ## [0.1.9] — 2026-12-27
 
 ### Added

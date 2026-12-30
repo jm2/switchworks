@@ -5,6 +5,7 @@ package agyad
 import (
 	"bytes"
 	"context"
+	"errors"
 	"image"
 	"image/png"
 	"os"
@@ -68,7 +69,7 @@ func TestACPDefaultAndLifecycle(t *testing.T) {
 		t.Fatalf("ref %+v", ref)
 	}
 	caps := h.Caps()
-	if !caps.Approve || !caps.Images || !caps.Policy || !caps.Interrupt {
+	if !caps.Steer || !caps.Approve || !caps.Images || !caps.Policy || !caps.Interrupt {
 		t.Fatalf("caps %+v", caps)
 	}
 	col.turn(t, h, "hello", "completed")
@@ -465,7 +466,7 @@ func TestACPProtocolOptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if hH.Caps().Images || hH.Caps().Approve {
+	if hH.Caps().Steer || hH.Caps().Images || hH.Caps().Approve {
 		t.Fatalf("headless caps %+v", hH.Caps())
 	}
 	colH.turn(t, hH, "hi", "completed")
@@ -569,4 +570,63 @@ func TestACPErrorHints(t *testing.T) {
 	}, (&collector{}).sink); err == nil || !strings.Contains(err.Error(), "agy conversations clean") {
 		t.Fatalf("want missing conversation hint, got %v", err)
 	}
+}
+
+// agy acp sessions advertise Caps.Steer and steer running turns (with text and
+// images) via concurrent session/prompt while refusing steers during open
+// approval prompts with ErrBusy.
+func TestACPSteer(t *testing.T) {
+	ctx := context.Background()
+	a, _, state := newACPAdapter(t, Options{}, nil)
+	col := &collector{}
+	h, err := a.Start(ctx, adapter.StartSpec{Cwd: t.TempDir(), ApprovalPolicy: "on-request", Sandbox: "workspace-write"}, col.sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !h.Caps().Steer {
+		t.Fatalf("agy acp should advertise Caps.Steer: %+v", h.Caps())
+	}
+
+	// Steer a running turn with an image attached.
+	from := len(col.all())
+	if err := h.Deliver(ctx, adapter.Input{Text: "SLOW"}, adapter.DeliverQueue); err != nil {
+		t.Fatal(err)
+	}
+	col.waitFor(t, from, "slow delta", func(e adapter.Event) bool {
+		_, ok := e.Payload.(model.ItemDelta)
+		return ok
+	})
+	png := testPNGBytes(t)
+	if err := h.Deliver(ctx, adapter.Input{
+		Text:   "check this",
+		Images: []model.Attachment{{Name: "s.png", MIME: "image/png", Data: png}},
+	}, adapter.DeliverSteer); err != nil {
+		t.Fatalf("steer with image: %v", err)
+	}
+	col.waitFor(t, from, "steered turn done", turnDone("completed"))
+	waitIdle(t, h)
+	msgs := items(col.all()[from:], model.KindItemCompleted, "agentMessage")
+	if len(msgs) != 2 || !strings.Contains(msgs[1].Text, "steered: check this") || !strings.Contains(msgs[1].Text, attach.SHA256(png)) {
+		t.Fatalf("steered msgs %+v", msgs)
+	}
+	s, err := acptest.ReadSession(state, h.Ref().ID)
+	if err != nil || len(s.Images) != 1 || s.Images[0].SHA256 != attach.SHA256(png) {
+		t.Fatalf("steer image not recorded: %+v %v", s, err)
+	}
+
+	// Steering while waiting for approval returns ErrBusy and leaves the prompt intact.
+	from = len(col.all())
+	if err := h.Deliver(ctx, adapter.Input{Text: "AUTOREVIEW"}, adapter.DeliverQueue); err != nil {
+		t.Fatal(err)
+	}
+	idx := col.waitFor(t, from, "approval request", func(e adapter.Event) bool { return e.Kind == model.KindApprovalRequested })
+	req := col.all()[idx].Payload.(model.ApprovalRequested)
+	if err := h.Deliver(ctx, adapter.Input{Text: "wait"}, adapter.DeliverSteer); !errors.Is(err, adapter.ErrBusy) {
+		t.Fatalf("steer during approval: %v, want ErrBusy", err)
+	}
+	if err := h.Resolve(ctx, req.ApprovalID, "accept"); err != nil {
+		t.Fatal(err)
+	}
+	col.waitFor(t, idx, "approval turn done", turnDone("completed"))
+	waitIdle(t, h)
 }

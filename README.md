@@ -29,11 +29,11 @@ by the tools you already use, under your own sign-ins.
 | Codex sessions through `codex app-server` | ✅ |
 | Goose sessions through the Agent Client Protocol (`goose acp`) | ✅ |
 | Other ACP agents, configured by name | ⚠️ Experimental |
-| Antigravity `agy` sessions through ACP (`agy acp`) or headless fallback | ⚠️ Experimental; ACP default on agy 1.6+ (approvals, images, fleet tools, live policy); headless fallback for older agy |
+| Antigravity `agy` sessions through ACP (`agy acp`) or headless fallback | ⚠️ Experimental; ACP default on agy 1.6+ (approvals, steer, images, fleet tools, live policy); headless fallback for older agy |
 | One fleet view of every session on every host | ✅ |
 | Start, stop, interrupt and resume sessions on any host | ✅ Sessions resume after a node or coordinator restart |
 | Approval prompts relayed to the web UI and CLI | ✅ Codex, Goose, agy (ACP) and other ACP agents |
-| Steer a running turn | ✅ Codex; other harnesses queue the message for the next turn |
+| Steer a running turn | ✅ Codex and agy (ACP); other harnesses queue the message for the next turn |
 | Change a running session's approval policy (`swk policy`, the composer's Approvals menu) | ✅ Codex (from its next turn), Goose, agy (ACP writable sessions) and ACP agents with session modes |
 | Agent-to-agent messaging across machines (`fleet_ask`, `fleet_send`, `fleet_spawn`, ...) | ✅ Rate limits, spawn depth, a daily token budget and an optional hop limit |
 | Questions from agents to you, with an inbox | ✅ |
