@@ -38,20 +38,20 @@ threads. If it dies, the adapter restarts it and resumes every live thread.
 See codex-app-server-notes.md for the option of using Codex's own shared daemon instead.
 
 **Delivery semantics.** The default mode, `auto`, puts a message into the
-target's running turn when its harness can steer (Codex `turn/steer`), so
-it is seen within one tool call rather than hours later, and never piles
-up; otherwise it starts a turn. Steering only adds input, so any agent may
-steer any session (a session can opt out with `accept_steer: false`), but
-interrupting cancels work, so agents interrupt only their own children
-unless `allow_steer_any` is set. Messages that arrive while a steer is in
-flight go in as one steer. A message queued with `queue` (or by a harness
-that cannot steer) waits for the session to be idle, then becomes a new
-turn, together with every other message waiting then (one turn for the
-backlog, not one each: each turn costs a full-context model call).
-People's messages wait ahead of agents'. `steer` goes into the running turn and
-falls back to `queue` when there is none. Messages from
-people are passed through verbatim; messages from anything else get a
-one-line `[switchworks msg=… from=… kind=…]` header.
+target's running turn when its harness can steer (Codex `turn/steer`, or
+`agy acp` concurrent `session/prompt`), so it is seen within one tool call
+rather than hours later, and never piles up; otherwise it starts a turn.
+Steering only adds input, so any agent may steer any session (a session can
+opt out with `accept_steer: false`), but interrupting cancels work, so agents
+interrupt only their own children unless `allow_steer_any` is set. Messages
+that arrive while a steer is in flight go in as one steer. A message queued
+with `queue` (or by a harness that cannot steer) waits for the session to be
+idle, then becomes a new turn, together with every other message waiting then
+(one turn for the backlog, not one each: each turn costs a full-context model
+call). People's messages wait ahead of agents'. `steer` goes into the running
+turn and falls back to `queue` when there is none. Messages from people are
+passed through verbatim; messages from anything else get a one-line
+`[switchworks msg=… from=… kind=…]` header.
 
 **Events are numbered by the node, deduplicated by the coordinator.** The
 coordinator stores an event only if its seq is above the session's last
@@ -315,3 +315,20 @@ usage as per-turn, and sets `HarnessExited: true` on mid-turn crashes so
 `continue_interrupted` covers ACP agents too. Coordinator agent-spawn
 guards for `agy` remain unchanged because `--sandbox` still does not
 confine file edits.
+
+**Mid-turn steering on `agy acp` via concurrent `session/prompt` (2026-12-30).**
+Standard ACP does not define a separate steer RPC, so `acpad` keeps `Caps.Steer`
+off by default (Goose and generic ACP agents queue messages). `agy acp` 1.5.0+
+implements steering by accepting a second concurrent `session/prompt` on the
+active session, so `agyad` opts in with `acpad.Config{SteerWithPrompt: true}`.
+Because the earlier `session/prompt` may settle with `end_turn` as soon as a
+steer arrives while the steered prompt continues the turn, `acpad` refcounts
+overlapping prompt RPCs on one `turnTrack` and delays `turn.completed`, tool
+cleanup, diffs, usage resolution, and `idle` until every in-flight prompt
+settles. Because `agy acp` rejects concurrent prompts with `-32603` while paused
+on a permission or elicitation prompt, `acpad` refuses steers with `ErrBusy`
+when approvals are pending and watches a short rejection window (`50ms`, holding
+new `session/update` notifications so accepted steers stay ordered ahead of
+post-steer replies and never split an in-flight `messageId`) so synchronous
+rejections fall back cleanly to queueing without emitting a bogus `userMessage`
+or disturbing the active turn.

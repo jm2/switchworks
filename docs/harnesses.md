@@ -9,10 +9,11 @@ shows what each host offers. Spawn with `--harness <name>`.
 | `codex` | `codex app-server` (JSON-RPC, stdio) | yes | yes | per thread (MCP) | yes (`localImage`) | `thread/resume` | done |
 | `goose` | ACP over stdio (`goose acp`) | yes | no (queued) | per session (ACP `mcpServers`) | yes (ACP image blocks) | `session/load` | done; tested against goose 1.54.0, 1.55.0 and 1.61.1 |
 | other ACP agents | ACP over stdio | yes | no (queued) | per session | if advertised | `session/resume` or `session/load` | experimental; tested with a fake ACP agent |
-| `agy` | ACP over stdio (`agy acp`, agy 1.6+); headless `stream-json` fallback | yes over ACP; no in headless | no (queued) | per session over ACP (opt-in workspace config in headless) | yes over ACP; no in headless | `session/resume` (`--conversation` in headless) | experimental; ACP tested against fake agy 1.6.4, headless run against 1.4.0–1.5.20 |
+| `agy` | ACP over stdio (`agy acp`, agy 1.6+); headless `stream-json` fallback | yes over ACP; no in headless | yes over ACP (`agy 1.5+`); no in headless | per session over ACP (opt-in workspace config in headless) | yes over ACP; no in headless | `session/resume` (`--conversation` in headless) | experimental; ACP tested against fake agy 1.6.4, headless run against 1.4.0–1.5.20 |
 
-Steering is a Codex feature. For the others, a message sent to a running
-turn (the default mode, `auto`, or `--steer`) is queued for the next turn,
+Steering is supported on Codex and `agy` over ACP. For the others (Goose,
+other ACP agents, and headless `agy`), a message sent to a running turn
+(the default mode, `auto`, or `--steer`) is queued for the next turn,
 together with any other waiting messages.
 
 **Versions to run.** The harnesses' own security fixes matter as much as
@@ -1058,6 +1059,25 @@ agy.jsonl "hello"` and report anything that renders oddly.
   (supporting both lazy `call_mcp_tool` and eager `mcp_<server>_<tool>`),
   with no `.agents/mcp_config.json` or global `settings.json` edits and no
   need to enable `fleet_tools`.
+- **Mid-turn steering.** `agy acp` (1.5.0+) accepts a second concurrent
+  `session/prompt` on an active session to steer the running turn, so
+  Switchworks advertises `Caps.Steer: true` (with text and image support).
+  Overlapping prompt RPCs stay grouped into one Switchworks turn until every
+  in-flight prompt finishes, cumulative `turnUsage` reports are deduplicated,
+  and `Interrupt` (`session/cancel`) cancels all overlapping prompts together.
+  Because `agy acp` rejects concurrent prompts with JSON-RPC `-32603` while
+  paused on a permission prompt or elicitation question, Switchworks refuses
+  steers with `ErrBusy` while an approval is pending (and catches synchronous
+  `-32603` races) so the node falls back cleanly to queueing without
+  disturbing the approval. Unlike Codex, `agy acp` does not echo
+  `user_message_chunk` when the model reads a steer (since agy 1.5.9) and
+  does not advertise steering in `initialize` or send a separate acceptance
+  acknowledgement; if no error arrives within the 50 ms rejection window,
+  Switchworks records the steered `userMessage` item even though `agy` has
+  not confirmed acceptance. If `agy` rejects the prompt after that window,
+  the message is not re-queued — a late permission/question-wait rejection
+  logs a warning while keeping the turn running, and any other late error
+  fails the turn.
 - **Interrupt and crash recovery.** `Interrupt` sends `session/cancel`
   without killing the process (unless it ignores cancel past the grace
   window). If `agy acp` exits mid-turn, `TurnCompleted.HarnessExited` is set
@@ -1090,9 +1110,9 @@ agy.jsonl "hello"` and report anything that renders oddly.
   also lacks `--disable-slash-commands` (messages starting with `/` can still
   trigger agy commands until upstream adds the flag, at which point
   Switchworks will pass it unless `slash_commands: true`), workspace-hook
-  trust guards, and mid-turn steering (ACP has no steer). Because of the
-  missing file-edit sandbox and mixed-version nodes, the coordinator keeps
-  its existing `agy` agent-spawn guards intact.
+  trust guards, and `allow_always` permission options. Because of the missing
+  file-edit sandbox and mixed-version nodes, the coordinator keeps its
+  existing `agy` agent-spawn guards intact.
 
 ### Headless mode (`protocol: "headless"`, `per_turn: true`, or pre-ACP agy)
 

@@ -94,6 +94,9 @@ const (
 	// EnvAgyAuthErr makes session/new fail with "Authentication required"
 	// in EnvAgy mode.
 	EnvAgyAuthErr = "SWK_FAKE_ACP_AGY_AUTHERR"
+	// EnvSteer enables agy-style concurrent session/prompt steering even
+	// outside EnvAgy mode.
+	EnvSteer = "SWK_FAKE_ACP_STEER"
 )
 
 // Env returns environment overrides that make a re-executed test binary act
@@ -149,6 +152,19 @@ func ReadSession(stateDir, id string) (*Session, error) {
 	return &s, json.Unmarshal(b, &s)
 }
 
+type steerMsg struct {
+	id     json.RawMessage
+	text   string
+	images [][]byte
+}
+
+type activeTurn struct {
+	cancel      chan struct{}
+	steers      chan steerMsg
+	waitingPerm bool
+	cancelled   bool
+}
+
 type agent struct {
 	out      io.Writer
 	wmu      sync.Mutex
@@ -156,7 +172,7 @@ type agent struct {
 
 	mu       sync.Mutex
 	sessions map[string]*Session
-	cancel   map[string]chan struct{}        // active turn per session
+	active   map[string]*activeTurn          // active turn per session
 	waiting  map[string]chan json.RawMessage // permission requests by id
 	nextReq  int
 	usage    int64
@@ -224,7 +240,7 @@ func Run(in io.Reader, out io.Writer, stateDir string) {
 		}
 	}
 	a := &agent{out: out, stateDir: stateDir, sessions: map[string]*Session{},
-		cancel: map[string]chan struct{}{}, waiting: map[string]chan json.RawMessage{}}
+		active: map[string]*activeTurn{}, waiting: map[string]chan json.RawMessage{}}
 	br := bufio.NewReaderSize(in, 1<<20)
 	for {
 		line, err := br.ReadBytes('\n')
@@ -237,7 +253,8 @@ func Run(in io.Reader, out io.Writer, stateDir string) {
 	}
 }
 
-func isAgy() bool { return os.Getenv(EnvAgy) == "1" }
+func isAgy() bool         { return os.Getenv(EnvAgy) == "1" }
+func supportsSteer() bool { return isAgy() || os.Getenv(EnvSteer) == "1" }
 
 func agyModes() []string {
 	if os.Getenv(EnvAgyNoAuto) == "1" {
@@ -468,9 +485,9 @@ func (a *agent) handle(line []byte) {
 		}
 		a.reply(m.ID, map[string]any{})
 	case "session/cancel":
-		if ch := a.cancel[p.SessionID]; ch != nil {
-			close(ch)
-			delete(a.cancel, p.SessionID)
+		if at := a.active[p.SessionID]; at != nil && !at.cancelled {
+			at.cancelled = true
+			close(at.cancel)
 		}
 	case "session/prompt":
 		s := a.load(p.SessionID)
@@ -497,9 +514,28 @@ func (a *agent) handle(line []byte) {
 		if len(images) > 0 {
 			a.save(s)
 		}
-		cancel := make(chan struct{})
-		a.cancel[s.ID] = cancel
-		go a.turn(m.ID, s, text, images, cancel)
+		if supportsSteer() {
+			if at := a.active[s.ID]; at != nil {
+				if at.waitingPerm || strings.Contains(text, "REJECTSTEER") {
+					a.fail(m.ID, -32603, fmt.Sprintf("Can't add this prompt to session %s: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again.", s.ID))
+					return
+				}
+				if strings.Contains(text, "LATEWAITERR") {
+					reqID := append(json.RawMessage(nil), m.ID...)
+					sid := s.ID
+					go func() {
+						time.Sleep(120 * time.Millisecond)
+						a.fail(reqID, -32603, fmt.Sprintf("Can't add this prompt to session %s: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again.", sid))
+					}()
+					return
+				}
+				at.steers <- steerMsg{id: append(json.RawMessage(nil), m.ID...), text: text, images: images}
+				return
+			}
+		}
+		at := &activeTurn{cancel: make(chan struct{}), steers: make(chan steerMsg, 16)}
+		a.active[s.ID] = at
+		go a.turn(m.ID, s, text, images, at)
 	default:
 		if len(m.ID) > 0 {
 			a.fail(m.ID, -32601, "method not found: "+m.Method)
@@ -508,12 +544,20 @@ func (a *agent) handle(line []byte) {
 }
 
 // ask sends a permission request and waits for the answer or a cancel.
-func (a *agent) ask(sid string, toolCall map[string]any, cancel chan struct{}) (outcome, optionID string) {
+func (a *agent) ask(sid string, toolCall map[string]any, at *activeTurn) (outcome, optionID string) {
+	a.mu.Lock()
+	at.waitingPerm = true
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		at.waitingPerm = false
+		a.mu.Unlock()
+	}()
 	ch := a.requestPermission(sid, toolCall)
 	select {
 	case r := <-ch:
 		return permOutcome(r)
-	case <-cancel:
+	case <-at.cancel:
 		// The client must still answer "cancelled"; wait briefly for it.
 		select {
 		case <-ch:
@@ -561,19 +605,29 @@ func (a *agent) requestPermission(sid string, toolCall map[string]any) chan json
 	return ch
 }
 
-func (a *agent) turn(id json.RawMessage, s *Session, text string, images [][]byte, cancel chan struct{}) {
+func (a *agent) turn(id json.RawMessage, s *Session, text string, images [][]byte, at *activeTurn) {
 	sid := s.ID
+	msgN := 0
 	msg := func(t string) {
+		msgN++
+		mid := fmt.Sprintf("m-%d-%d", msgN, len(t))
 		third := len(t) / 3
 		for _, part := range []string{t[:third], t[third : 2*third], t[2*third:]} {
-			a.update(sid, map[string]any{"sessionUpdate": "agent_message_chunk", "messageId": "m-" + fmt.Sprint(len(t)),
+			a.update(sid, map[string]any{"sessionUpdate": "agent_message_chunk", "messageId": mid,
 				"content": map[string]any{"type": "text", "text": part}})
 		}
 	}
+	clearActive := func() {
+		a.mu.Lock()
+		if a.active[sid] == at {
+			delete(a.active, sid)
+		}
+		a.mu.Unlock()
+	}
 	finish := func(stop, replyText string) {
 		a.mu.Lock()
-		if a.cancel[sid] == cancel {
-			delete(a.cancel, sid)
+		if a.active[sid] == at {
+			delete(a.active, sid)
 		}
 		if stop == "end_turn" {
 			s.History = append(s.History, [2]string{text, replyText})
@@ -611,9 +665,7 @@ func (a *agent) turn(id json.RawMessage, s *Session, text string, images [][]byt
 		msg(r)
 		finish("end_turn", r)
 	case strings.Contains(text, "TURNUSAGEFAIL"):
-		a.mu.Lock()
-		delete(a.cancel, sid)
-		a.mu.Unlock()
+		clearActive()
 		a.update(sid, map[string]any{
 			"sessionUpdate": "usage_update", "used": 500, "size": 1000000,
 			"_meta": map[string]any{"antigravity": map[string]any{
@@ -624,15 +676,15 @@ func (a *agent) turn(id json.RawMessage, s *Session, text string, images [][]byt
 	case strings.Contains(text, "GOOSEERR"):
 		// Like goose 1.57 and later: the error text streams, then the
 		// prompt fails with {"reason":"turn_failed"} as its data.
-		a.mu.Lock()
-		delete(a.cancel, sid)
-		a.mu.Unlock()
+		clearActive()
 		msg("model request failed: rate limited")
 		a.send(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32603,
 			"message": "model request failed: rate limited", "data": map[string]any{"reason": "turn_failed"}}})
 	case strings.Contains(text, "FAIL"):
 		a.mu.Lock()
-		delete(a.cancel, sid)
+		if a.active[sid] == at {
+			delete(a.active, sid)
+		}
 		if a.goose {
 			s.AccIn += 1000
 			s.AccOut += 50
@@ -665,11 +717,122 @@ func (a *agent) turn(id json.RawMessage, s *Session, text string, images [][]byt
 		finish("refusal", "")
 	case strings.Contains(text, "SLOW"):
 		msg("working")
-		<-cancel
-		finish("cancelled", "")
+		if !supportsSteer() {
+			<-at.cancel
+			finish("cancelled", "")
+			return
+		}
+		var pending []steerMsg
+		p1Settled := false
+		for {
+			select {
+			case <-at.cancel:
+				clearActive()
+				if !p1Settled {
+					a.reply(id, map[string]any{"stopReason": "cancelled"})
+				}
+				for _, pm := range pending {
+					a.reply(pm.id, map[string]any{"stopReason": "cancelled"})
+				}
+				return
+			case sm := <-at.steers:
+				if strings.Contains(sm.text, "WAITCANCEL") {
+					msg("steered: " + sm.text)
+					pending = append(pending, sm)
+					continue
+				}
+				if strings.Contains(sm.text, "MORE") {
+					if !p1Settled {
+						p1Settled = true
+						a.reply(id, map[string]any{"stopReason": "end_turn", "usage": map[string]any{
+							"totalTokens": 500, "inputTokens": 400, "outputTokens": 100,
+						}})
+					}
+					msg("steered: " + sm.text)
+					pending = append(pending, sm)
+					continue
+				}
+				if strings.Contains(sm.text, "STEERFAIL") {
+					clearActive()
+					if !p1Settled {
+						a.reply(id, map[string]any{"stopReason": "end_turn"})
+					}
+					for _, pm := range pending {
+						a.reply(pm.id, map[string]any{"stopReason": "end_turn"})
+					}
+					a.fail(sm.id, -32603, "steer provider failed")
+					return
+				}
+				if strings.Contains(sm.text, "LATEFAIL") {
+					if !p1Settled {
+						p1Settled = true
+						a.reply(id, map[string]any{"stopReason": "end_turn"})
+					}
+					time.Sleep(120 * time.Millisecond)
+					clearActive()
+					for _, pm := range pending {
+						a.reply(pm.id, map[string]any{"stopReason": "end_turn"})
+					}
+					a.fail(sm.id, -32603, "late steer provider failed")
+					return
+				}
+				if strings.Contains(sm.text, "SEPARATEUSAGE") {
+					clearActive()
+					if !p1Settled {
+						a.reply(id, map[string]any{"stopReason": "end_turn", "usage": map[string]any{
+							"totalTokens": 440, "inputTokens": 400, "outputTokens": 40,
+						}})
+					}
+					reply := "steered: " + sm.text
+					msg(reply)
+					for _, pm := range pending {
+						a.reply(pm.id, map[string]any{"stopReason": "end_turn"})
+					}
+					a.reply(sm.id, map[string]any{"stopReason": "end_turn", "usage": map[string]any{
+						"totalTokens": 330, "inputTokens": 300, "outputTokens": 30,
+					}})
+					return
+				}
+				if !p1Settled {
+					p1Settled = true
+					partUsage := map[string]any{
+						"inputTokens": 1000, "cachedReadTokens": 500, "outputTokens": 100, "thoughtTokens": 50, "totalTokens": 1150,
+					}
+					a.update(sid, map[string]any{
+						"sessionUpdate": "usage_update", "used": 1150, "size": 1000000,
+						"_meta": map[string]any{"antigravity": map[string]any{"turnUsage": partUsage}},
+					})
+					a.reply(id, map[string]any{"stopReason": "end_turn", "usage": partUsage})
+				}
+				reply := "steered: " + sm.text
+				if steerSeen, hasImg := codextest.SeeImages(sm.text, sm.images); hasImg {
+					reply += steerSeen
+				}
+				msg(reply)
+				finalUsage := map[string]any{
+					"inputTokens": 1800, "cachedReadTokens": 900, "outputTokens": 180, "thoughtTokens": 90, "totalTokens": 2070,
+				}
+				a.update(sid, map[string]any{
+					"sessionUpdate": "usage_update", "used": 2070, "size": 1000000,
+					"_meta": map[string]any{"antigravity": map[string]any{"turnUsage": finalUsage}},
+				})
+				a.mu.Lock()
+				if a.active[sid] == at {
+					delete(a.active, sid)
+				}
+				s.History = append(s.History, [2]string{text + " + " + sm.text, reply})
+				a.save(s)
+				a.mu.Unlock()
+				for _, pm := range pending {
+					a.reply(pm.id, map[string]any{"stopReason": "end_turn", "usage": finalUsage})
+				}
+				a.reply(sm.id, map[string]any{"stopReason": "end_turn", "usage": finalUsage})
+				return
+			}
+		}
 	case strings.Contains(text, "STUCK"):
 		msg("stuck")
-		<-cancel
+		<-at.cancel
 		select {} // ignore the cancel forever
 	case strings.Contains(text, "AUTOREVIEW"):
 		meta := map[string]any{"antigravity": map[string]any{"autoReview": map[string]any{
@@ -681,7 +844,7 @@ func (a *agent) turn(id json.RawMessage, s *Session, text string, images [][]byt
 		a.update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tc-ar", "name": "run_command",
 			"title": "run_command · rm /tmp/x", "kind": "execute", "status": "pending",
 			"rawInput": map[string]any{"CommandLine": "rm /tmp/x"}, "_meta": meta})
-		outcome, opt := a.ask(sid, tc, cancel)
+		outcome, opt := a.ask(sid, tc, at)
 		if outcome == "selected" && strings.HasPrefix(opt, "allow") {
 			a.update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc-ar", "status": "completed"})
 			msg("approved " + opt)
@@ -696,7 +859,7 @@ func (a *agent) turn(id json.RawMessage, s *Session, text string, images [][]byt
 			"kind": "edit", "status": "pending", "rawInput": map[string]any{"TargetFile": "/w/out.txt"}}
 		a.update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tc-wr", "name": "write_to_file",
 			"title": "write_to_file", "kind": "edit", "status": "pending", "rawInput": map[string]any{"TargetFile": "/w/out.txt"}})
-		outcome, opt := a.ask(sid, tc, cancel)
+		outcome, opt := a.ask(sid, tc, at)
 		if outcome == "selected" && strings.HasPrefix(opt, "allow") {
 			a.update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc-wr", "status": "completed"})
 			msg("wrote")
@@ -711,7 +874,7 @@ func (a *agent) turn(id json.RawMessage, s *Session, text string, images [][]byt
 			"kind": "read", "status": "pending", "rawInput": map[string]any{"AbsolutePath": "/etc/hosts"}}
 		a.update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tc-rd", "name": "view_file",
 			"title": "view_file /etc/hosts", "kind": "read", "status": "pending", "rawInput": map[string]any{"AbsolutePath": "/etc/hosts"}})
-		outcome, opt := a.ask(sid, tc, cancel)
+		outcome, opt := a.ask(sid, tc, at)
 		if outcome == "selected" && strings.HasPrefix(opt, "allow") {
 			a.update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc-rd", "status": "completed"})
 			msg("read allowed")
@@ -727,7 +890,7 @@ func (a *agent) turn(id json.RawMessage, s *Session, text string, images [][]byt
 			"kind": "other", "status": "pending", "rawInput": rawIn}
 		a.update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tc-lmcp", "name": "call_mcp_tool",
 			"title": "call_mcp_tool", "kind": "other", "status": "pending", "rawInput": rawIn})
-		outcome, opt := a.ask(sid, tc, cancel)
+		outcome, opt := a.ask(sid, tc, at)
 		if outcome != "selected" || !strings.HasPrefix(opt, "allow") {
 			a.update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc-lmcp", "status": "failed"})
 			finish("cancelled", "")
@@ -743,7 +906,7 @@ func (a *agent) turn(id json.RawMessage, s *Session, text string, images [][]byt
 			"kind": "other", "status": "pending", "rawInput": rawIn}
 		a.update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tc-emcp", "name": "mcp_swk_fleet_send",
 			"title": "mcp_swk_fleet_send", "kind": "other", "status": "pending", "rawInput": rawIn})
-		outcome, opt := a.ask(sid, tc, cancel)
+		outcome, opt := a.ask(sid, tc, at)
 		if outcome != "selected" || !strings.HasPrefix(opt, "allow") {
 			a.update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc-emcp", "status": "failed"})
 			finish("cancelled", "")
@@ -758,7 +921,7 @@ func (a *agent) turn(id json.RawMessage, s *Session, text string, images [][]byt
 			"rawInput": map[string]any{"command": "touch x"}}
 		a.update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tc-run", "title": "shell · touch x",
 			"kind": "execute", "status": "pending", "rawInput": map[string]any{"command": "touch x"}})
-		outcome, opt := a.ask(sid, tc, cancel)
+		outcome, opt := a.ask(sid, tc, at)
 		switch {
 		case outcome == "cancelled":
 			a.update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc-run", "status": "failed"})
@@ -789,7 +952,7 @@ func (a *agent) turn(id json.RawMessage, s *Session, text string, images [][]byt
 		meta := map[string]any{"goose": map[string]any{"toolCall": map[string]any{"toolName": "swk__fleet_reply", "extensionName": "swk"}}}
 		a.update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tc-fp", "title": "swk: fleet reply",
 			"rawInput": map[string]any{}, "_meta": meta})
-		outcome, opt := a.ask(sid, map[string]any{"toolCallId": "tc-fp", "title": "swk: fleet reply", "_meta": meta}, cancel)
+		outcome, opt := a.ask(sid, map[string]any{"toolCallId": "tc-fp", "title": "swk: fleet reply", "_meta": meta}, at)
 		if outcome != "selected" || !strings.HasPrefix(opt, "allow") {
 			finish("cancelled", "")
 			return

@@ -1164,3 +1164,404 @@ func TestAntigravityPerTurnUsageAndTurnUsageFail(t *testing.T) {
 		t.Fatalf("failed turn usage %+v", us)
 	}
 }
+
+// SteerWithPrompt enables mid-turn steering via concurrent session/prompt RPCs
+// (used by agy acp 1.5.0+): overlapping prompts share one Switchworks turn,
+// steered userMessage items appear before post-steer output, cumulative turn
+// usage is not double-counted, approval waits and synchronous -32603 rejections
+// fall back cleanly without breaking the active turn, and Interrupt cancels all
+// in-flight prompts.
+func TestSteerWithPrompt(t *testing.T) {
+	ctx := context.Background()
+	state := t.TempDir()
+	env := acptest.Env(state)
+	env[acptest.EnvAgy] = "1"
+	a := New(Config{Harness: "agy", Bin: os.Args[0], Env: env, SteerWithPrompt: true, Logf: t.Logf})
+	t.Cleanup(func() { _ = a.Close() })
+
+	h, r := start(t, a, adapter.StartSpec{ApprovalPolicy: "untrusted"})
+	reg := r.waitFor(t, "registered", kind(model.KindSessionRegistered)).Payload.(model.SessionRegistered)
+	if !reg.Caps.Steer || !h.Caps().Steer {
+		t.Fatalf("caps %+v, want Steer=true", reg.Caps)
+	}
+
+	// Steering while idle returns ErrNotActive.
+	if err := h.Deliver(ctx, adapter.Input{Text: "idle"}, adapter.DeliverSteer); !errors.Is(err, adapter.ErrNotActive) {
+		t.Fatalf("idle steer: %v, want ErrNotActive", err)
+	}
+
+	waitSlowDelta := func(from int) {
+		t.Helper()
+		r.waitFor(t, "slow delta", func(adapter.Event) bool {
+			for _, e := range r.all()[from:] {
+				if e.Kind == model.KindItemDelta {
+					return true
+				}
+			}
+			return false
+		})
+	}
+
+	// 1. Standard steer: P1 yields early with partial usage (1150), P2 finishes
+	// with cumulative turnUsage (2070). Expect one TurnCompleted, userMessage
+	// ordered before post-steer text, and no double-counted usage.
+	from := len(r.all())
+	turns := r.countTurns()
+	if err := h.Deliver(ctx, adapter.Input{Text: "SLOW"}, adapter.DeliverQueue); err != nil {
+		t.Fatal(err)
+	}
+	waitSlowDelta(from)
+	if err := h.Deliver(ctx, adapter.Input{Text: "focus on tests"}, adapter.DeliverSteer); err != nil {
+		t.Fatalf("steer: %v", err)
+	}
+	tc := r.waitTurns(t, turns+1)
+	waitStatus(t, h, model.StatusIdle)
+	if tc.Status != "completed" {
+		t.Fatalf("steered turn %+v", tc)
+	}
+	if r.countTurns() != turns+1 {
+		t.Fatalf("expected 1 turn completion, got %d", r.countTurns()-turns)
+	}
+	evs := r.all()[from:]
+	idxSteerUser, idxSteerReply := -1, -1
+	for i, e := range evs {
+		it, ok := e.Payload.(model.Item)
+		if !ok {
+			continue
+		}
+		if e.Kind == model.KindItemStarted && it.ItemType == "userMessage" && strings.HasSuffix(it.ItemID, "-steer-1") {
+			if it.TurnID != tc.TurnID {
+				t.Fatalf("steer item turn %q != %q", it.TurnID, tc.TurnID)
+			}
+			idxSteerUser = i
+		}
+		if e.Kind == model.KindItemStarted && it.ItemType == "agentMessage" && idxSteerUser >= 0 {
+			idxSteerReply = i
+		}
+	}
+	if idxSteerUser < 0 || idxSteerReply <= idxSteerUser {
+		t.Fatalf("steer userMessage not ordered before steered reply (user=%d reply=%d)\n%s", idxSteerUser, idxSteerReply, dump(evs))
+	}
+	msgs := items(evs, model.KindItemCompleted, "agentMessage")
+	if len(msgs) != 2 || msgs[0].Text != "working" || msgs[1].Text != "steered: focus on tests" {
+		t.Fatalf("messages %+v\n%s", msgs, dump(evs))
+	}
+	us := usageEvents(evs)
+	if len(us) != 1 || us[0].Last.TotalTokens != 2070 || us[0].Last.InputTokens != 1800 {
+		t.Fatalf("steered usage %+v, want single cumulative 2070", us)
+	}
+
+	// 2. Consecutive steers (MORE + final) and image attachment on steer.
+	from = len(r.all())
+	turns = r.countTurns()
+	if err := h.Deliver(ctx, adapter.Input{Text: "SLOW"}, adapter.DeliverQueue); err != nil {
+		t.Fatal(err)
+	}
+	waitSlowDelta(from)
+	if err := h.Deliver(ctx, adapter.Input{Text: "MORE first"}, adapter.DeliverSteer); err != nil {
+		t.Fatalf("first steer: %v", err)
+	}
+	r.waitFor(t, "first steer reply", func(adapter.Event) bool {
+		for _, m := range items(r.all()[from:], model.KindItemCompleted, "agentMessage") {
+			if m.Text == "steered: MORE first" {
+				return true
+			}
+		}
+		for _, e := range r.all()[from:] {
+			if d, ok := e.Payload.(model.ItemDelta); ok && strings.Contains(d.Text, "first") {
+				return true
+			}
+		}
+		return false
+	})
+	imgs := testImages(t, 4)
+	if err := h.Deliver(ctx, adapter.Input{Text: "wrap up", Images: imgs}, adapter.DeliverSteer); err != nil {
+		t.Fatalf("second steer with image: %v", err)
+	}
+	tc = r.waitTurns(t, turns+1)
+	waitStatus(t, h, model.StatusIdle)
+	if tc.Status != "completed" {
+		t.Fatalf("multi-steer turn %+v", tc)
+	}
+	evs = r.all()[from:]
+	if u := items(evs, model.KindItemStarted, "userMessage"); len(u) != 3 {
+		t.Fatalf("want 3 userMessage items (initial + 2 steers), got %d\n%s", len(u), dump(evs))
+	}
+	msgs = items(evs, model.KindItemCompleted, "agentMessage")
+	if len(msgs) != 3 || !strings.Contains(msgs[2].Text, "steered: wrap up") || !strings.Contains(msgs[2].Text, imgs[0].SHA256) {
+		t.Fatalf("multi-steer messages %+v", msgs)
+	}
+	if us = usageEvents(evs); len(us) != 1 || us[0].Last.TotalTokens != 2070 {
+		t.Fatalf("multi-steer duplicate usage %+v, want 2070", us)
+	}
+
+	// 3. Separate per-prompt usage reports (non-cumulative) sum cleanly.
+	from = len(r.all())
+	turns = r.countTurns()
+	if err := h.Deliver(ctx, adapter.Input{Text: "SLOW"}, adapter.DeliverQueue); err != nil {
+		t.Fatal(err)
+	}
+	waitSlowDelta(from)
+	if err := h.Deliver(ctx, adapter.Input{Text: "SEPARATEUSAGE"}, adapter.DeliverSteer); err != nil {
+		t.Fatalf("separate usage steer: %v", err)
+	}
+	r.waitTurns(t, turns+1)
+	waitStatus(t, h, model.StatusIdle)
+	if us = usageEvents(r.all()[from:]); len(us) != 1 || us[0].Last.TotalTokens != 770 || us[0].Last.InputTokens != 700 {
+		t.Fatalf("separate usage %+v, want summed 770", us)
+	}
+
+	// 4. Steering while waiting for approval returns ErrBusy immediately without
+	// disturbing the pending approval prompt.
+	from = len(r.all())
+	turns = r.countTurns()
+	if err := h.Deliver(ctx, adapter.Input{Text: "AUTOREVIEW"}, adapter.DeliverQueue); err != nil {
+		t.Fatal(err)
+	}
+	var ar model.ApprovalRequested
+	r.waitFor(t, "approval", func(adapter.Event) bool {
+		for _, e := range r.all()[from:] {
+			if p, ok := e.Payload.(model.ApprovalRequested); ok {
+				ar = p
+				return true
+			}
+		}
+		return false
+	})
+	waitStatus(t, h, model.StatusWaitingApproval)
+	if err := h.Deliver(ctx, adapter.Input{Text: "during approval"}, adapter.DeliverSteer); !errors.Is(err, adapter.ErrBusy) {
+		t.Fatalf("steer while waiting approval: %v, want ErrBusy", err)
+	}
+	if err := h.Resolve(ctx, ar.ApprovalID, "accept"); err != nil {
+		t.Fatal(err)
+	}
+	tc = r.waitTurns(t, turns+1)
+	waitStatus(t, h, model.StatusIdle)
+	if tc.Status != "completed" {
+		t.Fatalf("approval turn %+v", tc)
+	}
+	if u := items(r.all()[from:], model.KindItemStarted, "userMessage"); len(u) != 1 {
+		t.Fatalf("rejected approval steer emitted userMessage: %+v", u)
+	}
+
+	// 5. Synchronous -32603 rejection (e.g. raced permission/question wait)
+	// returns error, emits no bogus userMessage, and leaves P1 intact; a late
+	// -32603 wait rejection warns without failing P1; a follow-up steer succeeds.
+	from = len(r.all())
+	turns = r.countTurns()
+	if err := h.Deliver(ctx, adapter.Input{Text: "SLOW"}, adapter.DeliverQueue); err != nil {
+		t.Fatal(err)
+	}
+	waitSlowDelta(from)
+	if err := h.Deliver(ctx, adapter.Input{Text: "REJECTSTEER"}, adapter.DeliverSteer); err == nil || !strings.Contains(err.Error(), "waiting for a permission") {
+		t.Fatalf("synchronous reject steer: %v", err)
+	}
+	if u := items(r.all()[from:], model.KindItemStarted, "userMessage"); len(u) != 1 {
+		t.Fatalf("synchronous reject emitted bogus userMessage: %+v", u)
+	}
+	if err := h.Deliver(ctx, adapter.Input{Text: "LATEWAITERR"}, adapter.DeliverSteer); err != nil {
+		t.Fatalf("late wait err steer should return nil after reject window: %v", err)
+	}
+	r.waitFor(t, "late wait warning", func(adapter.Event) bool {
+		for _, e := range r.all()[from:] {
+			if e.Kind == model.KindWarning {
+				if w, ok := e.Payload.(model.ErrorEvent); ok && strings.Contains(w.Message, "rejected while waiting") {
+					return true
+				}
+			}
+		}
+		return false
+	})
+	if r.countTurns() != turns {
+		t.Fatalf("turn ended after late wait rejection: %s", dump(r.all()[from:]))
+	}
+	if err := h.Deliver(ctx, adapter.Input{Text: "finish cleanly"}, adapter.DeliverSteer); err != nil {
+		t.Fatalf("recovery steer: %v", err)
+	}
+	tc = r.waitTurns(t, turns+1)
+	waitStatus(t, h, model.StatusIdle)
+	if tc.Status != "completed" {
+		t.Fatalf("recovery turn %+v", tc)
+	}
+
+	// 6. Synchronous steer failure while P1 settles early finalizes cleanly
+	// (no stuck turn); asynchronous non-wait steer failure fails the merged turn.
+	from = len(r.all())
+	turns = r.countTurns()
+	if err := h.Deliver(ctx, adapter.Input{Text: "SLOW"}, adapter.DeliverQueue); err != nil {
+		t.Fatal(err)
+	}
+	waitSlowDelta(from)
+	if err := h.Deliver(ctx, adapter.Input{Text: "STEERFAIL"}, adapter.DeliverSteer); err == nil {
+		t.Fatal("expected immediate steer failure error")
+	}
+	tc = r.waitTurns(t, turns+1)
+	waitStatus(t, h, model.StatusIdle)
+	if tc.Status != "completed" {
+		t.Fatalf("early-settled P1 with synchronously rejected steer: %+v", tc)
+	}
+
+	from = len(r.all())
+	turns = r.countTurns()
+	if err := h.Deliver(ctx, adapter.Input{Text: "SLOW"}, adapter.DeliverQueue); err != nil {
+		t.Fatal(err)
+	}
+	waitSlowDelta(from)
+	if err := h.Deliver(ctx, adapter.Input{Text: "LATEFAIL"}, adapter.DeliverSteer); err != nil {
+		t.Fatalf("late fail steer should return nil before late error: %v", err)
+	}
+	tc = r.waitTurns(t, turns+1)
+	waitStatus(t, h, model.StatusIdle)
+	if tc.Status != "failed" || tc.Error != "late steer provider failed" {
+		t.Fatalf("late steer failure turn %+v, want failed with late steer provider failed", tc)
+	}
+
+	// 7. Interrupt cancels overlapping P1 + P2 cleanly with one TurnCompleted.
+	from = len(r.all())
+	turns = r.countTurns()
+	if err := h.Deliver(ctx, adapter.Input{Text: "SLOW"}, adapter.DeliverQueue); err != nil {
+		t.Fatal(err)
+	}
+	waitSlowDelta(from)
+	if err := h.Deliver(ctx, adapter.Input{Text: "WAITCANCEL"}, adapter.DeliverSteer); err != nil {
+		t.Fatalf("waitcancel steer: %v", err)
+	}
+	if err := h.Interrupt(ctx); err != nil {
+		t.Fatalf("interrupt overlapping prompts: %v", err)
+	}
+	tc = r.waitTurns(t, turns+1)
+	waitStatus(t, h, model.StatusIdle)
+	if tc.Status != "interrupted" {
+		t.Fatalf("interrupted overlapping turn %+v", tc)
+	}
+	if r.countTurns() != turns+1 {
+		t.Fatalf("expected 1 turn completion on cancel, got %d", r.countTurns()-turns)
+	}
+	// Session stays usable afterward.
+	if tc := r.turn(t, h, "after steer"); tc.Status != "completed" {
+		t.Fatalf("turn after steer tests: %+v", tc)
+	}
+}
+
+// An Interrupt landing after a steer reserves its slot and before c.Prompt
+// writes must reject the steer before sending it, never record it in the
+// interrupted turn, and leave the session idle for subsequent turns.
+func TestSteerInterruptRace(t *testing.T) {
+	ctx := context.Background()
+	state := t.TempDir()
+	env := acptest.Env(state)
+	env[acptest.EnvAgy] = "1"
+	a := New(Config{Harness: "agy", Bin: os.Args[0], Env: env, SteerWithPrompt: true, Logf: t.Logf})
+	t.Cleanup(func() { _ = a.Close() })
+
+	h, r := start(t, a, adapter.StartSpec{ApprovalPolicy: "untrusted"})
+	r.waitFor(t, "registered", kind(model.KindSessionRegistered))
+
+	if err := h.Deliver(ctx, adapter.Input{Text: "SLOW"}, adapter.DeliverQueue); err != nil {
+		t.Fatal(err)
+	}
+	r.waitFor(t, "slow delta", kind(model.KindItemDelta))
+
+	paused := make(chan struct{})
+	resume := make(chan struct{})
+	ah := h.(*handle)
+	ah.mu.Lock()
+	ah.beforeSteerPrompt = func() {
+		close(paused)
+		<-resume
+	}
+	ah.mu.Unlock()
+
+	steerErr := make(chan error, 1)
+	go func() {
+		steerErr <- h.Deliver(ctx, adapter.Input{Text: "must not run"}, adapter.DeliverSteer)
+	}()
+
+	<-paused
+	if err := h.Interrupt(ctx); err != nil {
+		close(resume)
+		t.Fatalf("Interrupt: %v", err)
+	}
+	close(resume)
+
+	if err := <-steerErr; !errors.Is(err, adapter.ErrNotActive) {
+		t.Fatalf("raced steer err = %v, want ErrNotActive", err)
+	}
+	ah.mu.Lock()
+	ah.beforeSteerPrompt = nil
+	ah.mu.Unlock()
+
+	tc := r.waitTurns(t, 1)
+	waitStatus(t, h, model.StatusIdle)
+	if tc.Status != "interrupted" {
+		t.Fatalf("interrupted turn %+v", tc)
+	}
+	evs := r.all()
+	if u := items(evs, model.KindItemStarted, "userMessage"); len(u) != 1 {
+		t.Fatalf("aborted steer emitted userMessage: %+v\n%s", u, dump(evs))
+	}
+	for _, m := range items(evs, model.KindItemCompleted, "agentMessage") {
+		if strings.Contains(m.Text, "must not run") {
+			t.Fatalf("aborted steer ran on agent: %+v", m)
+		}
+	}
+	// Fake session did not run the aborted steer, and subsequent turns work.
+	s, err := acptest.ReadSession(state, h.Ref().ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.History) != 0 {
+		t.Fatalf("aborted steer recorded in agent history: %+v", s.History)
+	}
+	if tc := r.turn(t, h, "next turn"); tc.Status != "completed" {
+		t.Fatalf("follow-up turn %+v", tc)
+	}
+	msgs := items(r.all(), model.KindItemCompleted, "agentMessage")
+	if last := msgs[len(msgs)-1]; last.Text != "echo: next turn" {
+		t.Fatalf("follow-up reply %q, want %q", last.Text, "echo: next turn")
+	}
+}
+
+// resolveTurnUsage normalizes missing TotalTokens (0 -> InputTokens +
+// OutputTokens) per report before summing, preserves explicitly reported
+// nonzero totals, deduplicates identical reports, and prefers a cumulative
+// streamed turnUsage that covers every prompt report.
+func TestResolveTurnUsage(t *testing.T) {
+	// Missing TotalTokens on one report + explicit TotalTokens on another.
+	got := resolveTurnUsage([]*acp.Usage{
+		{InputTokens: 400, OutputTokens: 40, TotalTokens: 0},
+		{InputTokens: 300, OutputTokens: 30, TotalTokens: 330},
+	}, nil)
+	if got == nil || got.TotalTokens != 770 || got.InputTokens != 700 || got.OutputTokens != 70 {
+		t.Fatalf("missing+explicit total: %+v, want total=770 in=700 out=70", got)
+	}
+
+	// Explicit nonzero TotalTokens (including thought tokens) preserved alongside missing total.
+	th := int64(20)
+	got = resolveTurnUsage([]*acp.Usage{
+		{InputTokens: 400, OutputTokens: 40, ThoughtTokens: &th, TotalTokens: 460},
+		{InputTokens: 300, OutputTokens: 30, TotalTokens: 0},
+	}, nil)
+	if got == nil || got.TotalTokens != 790 || got.ThoughtTokens == nil || *got.ThoughtTokens != 20 {
+		t.Fatalf("thought+missing total: %+v, want total=790 thought=20", got)
+	}
+
+	// Cumulative streamed turnUsage covering all reports is returned as-is.
+	streamed := &acp.Usage{InputTokens: 900, OutputTokens: 90, TotalTokens: 990}
+	got = resolveTurnUsage([]*acp.Usage{
+		{InputTokens: 400, OutputTokens: 40, TotalTokens: 0},
+		{InputTokens: 900, OutputTokens: 90, TotalTokens: 990},
+	}, streamed)
+	if got == nil || got.TotalTokens != 990 || got.InputTokens != 900 {
+		t.Fatalf("cumulative streamed: %+v, want 990", got)
+	}
+
+	// Duplicate reports without streamed turnUsage are deduplicated.
+	got = resolveTurnUsage([]*acp.Usage{
+		{InputTokens: 500, OutputTokens: 50, TotalTokens: 550},
+		{InputTokens: 500, OutputTokens: 50, TotalTokens: 550},
+	}, nil)
+	if got == nil || got.TotalTokens != 550 {
+		t.Fatalf("duplicate reports: %+v, want 550", got)
+	}
+}

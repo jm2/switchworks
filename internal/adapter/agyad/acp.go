@@ -72,6 +72,7 @@ func (a *Adapter) acpAdapter() *acpad.Adapter {
 		Bin:             a.cfg.Bin,
 		Env:             a.cfg.Env,
 		ConfigOptions:   cfgOpts,
+		SteerWithPrompt: true,
 		ArgsFor:         a.acpArgs,
 		ModesFor:        acpModes,
 		PolicyStrict:    acpPolicyStrict,
