@@ -1071,8 +1071,13 @@ agy.jsonl "hello"` and report anything that renders oddly.
   `-32603` races) so the node falls back cleanly to queueing without
   disturbing the approval. Unlike Codex, `agy acp` does not echo
   `user_message_chunk` when the model reads a steer (since agy 1.5.9) and
-  does not advertise steering in `initialize`; Switchworks records the
-  steered `userMessage` item once accepted.
+  does not advertise steering in `initialize` or send a separate acceptance
+  acknowledgement; if no error arrives within the 50 ms rejection window,
+  Switchworks records the steered `userMessage` item even though `agy` has
+  not confirmed acceptance. If `agy` rejects the prompt after that window,
+  the message is not re-queued — a late permission/question-wait rejection
+  logs a warning while keeping the turn running, and any other late error
+  fails the turn.
 - **Interrupt and crash recovery.** `Interrupt` sends `session/cancel`
   without killing the process (unless it ignores cancel past the grace
   window). If `agy acp` exits mid-turn, `TurnCompleted.HarnessExited` is set

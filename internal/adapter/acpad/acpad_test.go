@@ -1442,3 +1442,126 @@ func TestSteerWithPrompt(t *testing.T) {
 		t.Fatalf("turn after steer tests: %+v", tc)
 	}
 }
+
+// An Interrupt landing after a steer reserves its slot and before c.Prompt
+// writes must reject the steer before sending it, never record it in the
+// interrupted turn, and leave the session idle for subsequent turns.
+func TestSteerInterruptRace(t *testing.T) {
+	ctx := context.Background()
+	state := t.TempDir()
+	env := acptest.Env(state)
+	env[acptest.EnvAgy] = "1"
+	a := New(Config{Harness: "agy", Bin: os.Args[0], Env: env, SteerWithPrompt: true, Logf: t.Logf})
+	t.Cleanup(func() { _ = a.Close() })
+
+	h, r := start(t, a, adapter.StartSpec{ApprovalPolicy: "untrusted"})
+	r.waitFor(t, "registered", kind(model.KindSessionRegistered))
+
+	if err := h.Deliver(ctx, adapter.Input{Text: "SLOW"}, adapter.DeliverQueue); err != nil {
+		t.Fatal(err)
+	}
+	r.waitFor(t, "slow delta", kind(model.KindItemDelta))
+
+	paused := make(chan struct{})
+	resume := make(chan struct{})
+	ah := h.(*handle)
+	ah.mu.Lock()
+	ah.beforeSteerPrompt = func() {
+		close(paused)
+		<-resume
+	}
+	ah.mu.Unlock()
+
+	steerErr := make(chan error, 1)
+	go func() {
+		steerErr <- h.Deliver(ctx, adapter.Input{Text: "must not run"}, adapter.DeliverSteer)
+	}()
+
+	<-paused
+	if err := h.Interrupt(ctx); err != nil {
+		close(resume)
+		t.Fatalf("Interrupt: %v", err)
+	}
+	close(resume)
+
+	if err := <-steerErr; !errors.Is(err, adapter.ErrNotActive) {
+		t.Fatalf("raced steer err = %v, want ErrNotActive", err)
+	}
+	ah.mu.Lock()
+	ah.beforeSteerPrompt = nil
+	ah.mu.Unlock()
+
+	tc := r.waitTurns(t, 1)
+	waitStatus(t, h, model.StatusIdle)
+	if tc.Status != "interrupted" {
+		t.Fatalf("interrupted turn %+v", tc)
+	}
+	evs := r.all()
+	if u := items(evs, model.KindItemStarted, "userMessage"); len(u) != 1 {
+		t.Fatalf("aborted steer emitted userMessage: %+v\n%s", u, dump(evs))
+	}
+	for _, m := range items(evs, model.KindItemCompleted, "agentMessage") {
+		if strings.Contains(m.Text, "must not run") {
+			t.Fatalf("aborted steer ran on agent: %+v", m)
+		}
+	}
+	// Fake session did not run the aborted steer, and subsequent turns work.
+	s, err := acptest.ReadSession(state, h.Ref().ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.History) != 0 {
+		t.Fatalf("aborted steer recorded in agent history: %+v", s.History)
+	}
+	if tc := r.turn(t, h, "next turn"); tc.Status != "completed" {
+		t.Fatalf("follow-up turn %+v", tc)
+	}
+	msgs := items(r.all(), model.KindItemCompleted, "agentMessage")
+	if last := msgs[len(msgs)-1]; last.Text != "echo: next turn" {
+		t.Fatalf("follow-up reply %q, want %q", last.Text, "echo: next turn")
+	}
+}
+
+// resolveTurnUsage normalizes missing TotalTokens (0 -> InputTokens +
+// OutputTokens) per report before summing, preserves explicitly reported
+// nonzero totals, deduplicates identical reports, and prefers a cumulative
+// streamed turnUsage that covers every prompt report.
+func TestResolveTurnUsage(t *testing.T) {
+	// Missing TotalTokens on one report + explicit TotalTokens on another.
+	got := resolveTurnUsage([]*acp.Usage{
+		{InputTokens: 400, OutputTokens: 40, TotalTokens: 0},
+		{InputTokens: 300, OutputTokens: 30, TotalTokens: 330},
+	}, nil)
+	if got == nil || got.TotalTokens != 770 || got.InputTokens != 700 || got.OutputTokens != 70 {
+		t.Fatalf("missing+explicit total: %+v, want total=770 in=700 out=70", got)
+	}
+
+	// Explicit nonzero TotalTokens (including thought tokens) preserved alongside missing total.
+	th := int64(20)
+	got = resolveTurnUsage([]*acp.Usage{
+		{InputTokens: 400, OutputTokens: 40, ThoughtTokens: &th, TotalTokens: 460},
+		{InputTokens: 300, OutputTokens: 30, TotalTokens: 0},
+	}, nil)
+	if got == nil || got.TotalTokens != 790 || got.ThoughtTokens == nil || *got.ThoughtTokens != 20 {
+		t.Fatalf("thought+missing total: %+v, want total=790 thought=20", got)
+	}
+
+	// Cumulative streamed turnUsage covering all reports is returned as-is.
+	streamed := &acp.Usage{InputTokens: 900, OutputTokens: 90, TotalTokens: 990}
+	got = resolveTurnUsage([]*acp.Usage{
+		{InputTokens: 400, OutputTokens: 40, TotalTokens: 0},
+		{InputTokens: 900, OutputTokens: 90, TotalTokens: 990},
+	}, streamed)
+	if got == nil || got.TotalTokens != 990 || got.InputTokens != 900 {
+		t.Fatalf("cumulative streamed: %+v, want 990", got)
+	}
+
+	// Duplicate reports without streamed turnUsage are deduplicated.
+	got = resolveTurnUsage([]*acp.Usage{
+		{InputTokens: 500, OutputTokens: 50, TotalTokens: 550},
+		{InputTokens: 500, OutputTokens: 50, TotalTokens: 550},
+	}, nil)
+	if got == nil || got.TotalTokens != 550 {
+		t.Fatalf("duplicate reports: %+v, want 550", got)
+	}
+}

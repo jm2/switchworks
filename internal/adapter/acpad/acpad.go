@@ -305,6 +305,11 @@ type handle struct {
 	spec adapter.StartSpec
 	sink adapter.Sink
 
+	// wireMu orders session/prompt steer writes against session/cancel so an
+	// interrupt cannot emit session/cancel before an admitted steer writes its
+	// prompt. Always acquire wireMu before mu; never hold wireMu across emit.
+	wireMu sync.Mutex
+
 	mu           sync.Mutex
 	c            *acp.Client
 	sessionID    string
@@ -339,6 +344,10 @@ type handle struct {
 	// setup is the agent's session setup (its modes and config options),
 	// for SetApprovalPolicy.
 	setup *acp.SessionSetup
+
+	// beforeSteerPrompt is an optional test hook run in deliverSteer after
+	// reserving a slot on h.turn and before acquiring wireMu to send c.Prompt.
+	beforeSteerPrompt func()
 }
 
 func (h *handle) turnIDLocked() string {
@@ -963,12 +972,41 @@ func (h *handle) deliverSteer(ctx context.Context, in adapter.Input) error {
 	}
 	t.inFlight++
 	h.steerHolding++
+	hook := h.beforeSteerPrompt
 	h.mu.Unlock()
 
+	if hook != nil {
+		hook()
+	}
+
+	// Re-check turn state under wireMu -> mu so an Interrupt/shutdown/cancel
+	// cannot send session/cancel before this prompt hits the wire.
+	h.wireMu.Lock()
+	h.mu.Lock()
+	if h.closed || h.c != c || h.turn != t || t.cancelling || t.ending {
+		closed := h.closed
+		h.mu.Unlock()
+		h.wireMu.Unlock()
+		h.releaseSteerHold()
+		h.dropSteer(c, t, false)
+		if closed {
+			return adapter.ErrClosed
+		}
+		return adapter.ErrNotActive
+	}
+	if len(h.approvals) > 0 || h.status == model.StatusWaitingApproval {
+		h.mu.Unlock()
+		h.wireMu.Unlock()
+		h.releaseSteerHold()
+		h.dropSteer(c, t, false)
+		return fmt.Errorf("%w: %s is waiting for an approval", adapter.ErrBusy, h.a.cfg.Harness)
+	}
+	h.mu.Unlock()
 	steerTurn, err := c.Prompt(sid, in.Text, imageBlocks(in.Images)...)
+	h.wireMu.Unlock()
 	if err != nil {
 		h.releaseSteerHold()
-		h.dropSteer(c, t)
+		h.dropSteer(c, t, false)
 		return fmt.Errorf("%s: %w", h.a.cfg.Harness, err)
 	}
 
@@ -988,7 +1026,7 @@ func (h *handle) deliverSteer(ctx context.Context, in adapter.Input) error {
 	case r := <-resCh:
 		if r.err != nil {
 			h.releaseSteerHold()
-			cancelling := h.dropSteer(c, t)
+			cancelling := h.dropSteer(c, t, true)
 			if cancelling {
 				return adapter.ErrNotActive
 			}
@@ -1106,11 +1144,18 @@ func (h *handle) releaseSteerHold() {
 }
 
 // dropSteer releases the slot reserved for a rejected steer without tainting
-// the active turn's status. If the initial prompt already finished while the
-// steer was being rejected, it finalizes the turn now.
-func (h *handle) dropSteer(c *acp.Client, t *turnTrack) bool {
+// the active turn's status. When markInterrupted is true and the turn is being
+// cancelled (the prompt had already been written before cancel), the turn's
+// status is raised to "interrupted". If the initial prompt already finished
+// while the steer was being rejected, it finalizes the turn now.
+func (h *handle) dropSteer(c *acp.Client, t *turnTrack, markInterrupted bool) bool {
 	h.mu.Lock()
 	cancelling := t.cancelling
+	if markInterrupted && cancelling && (!t.hasResult || statusRank("interrupted") > statusRank(t.status)) {
+		t.hasResult = true
+		t.status = "interrupted"
+		t.errText = ""
+	}
 	t.inFlight--
 	done := t.inFlight == 0 && !t.ending
 	if done {
@@ -1340,19 +1385,26 @@ func sameACPUsage(a, b *acp.Usage) bool {
 		sameInt64Ptr(a.ThoughtTokens, b.ThoughtTokens) && sameInt64Ptr(a.CachedReadTokens, b.CachedReadTokens)
 }
 
+func acpTotalTokens(u *acp.Usage) int64 {
+	if u == nil {
+		return 0
+	}
+	if u.TotalTokens != 0 {
+		return u.TotalTokens
+	}
+	return u.InputTokens + u.OutputTokens
+}
+
 func acpToModelUsage(u *acp.Usage) model.Usage {
 	if u == nil {
 		return model.Usage{}
 	}
-	rep := model.Usage{InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, TotalTokens: u.TotalTokens}
+	rep := model.Usage{InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, TotalTokens: acpTotalTokens(u)}
 	if u.CachedReadTokens != nil {
 		rep.CachedInputTokens = *u.CachedReadTokens
 	}
 	if u.ThoughtTokens != nil {
 		rep.ReasoningTokens = *u.ThoughtTokens
-	}
-	if rep.TotalTokens == 0 {
-		rep.TotalTokens = rep.InputTokens + rep.OutputTokens
 	}
 	return rep
 }
@@ -1379,7 +1431,7 @@ func addACPUsage(a, b *acp.Usage) *acp.Usage {
 		return cloneACPUsage(a)
 	}
 	return &acp.Usage{
-		TotalTokens:      a.TotalTokens + b.TotalTokens,
+		TotalTokens:      acpTotalTokens(a) + acpTotalTokens(b),
 		InputTokens:      a.InputTokens + b.InputTokens,
 		OutputTokens:     a.OutputTokens + b.OutputTokens,
 		ThoughtTokens:    addInt64Ptr(a.ThoughtTokens, b.ThoughtTokens),
@@ -1589,11 +1641,19 @@ func covers(a, b model.Usage) bool {
 // answered "cancelled", as the protocol requires. An agent that does not
 // end the turn within cancelGrace is killed and the session reopened.
 func (h *handle) Interrupt(ctx context.Context) error {
-	c, sid, err := h.client()
-	if err != nil {
-		return err
-	}
+	h.wireMu.Lock()
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		h.wireMu.Unlock()
+		return adapter.ErrClosed
+	}
+	c, sid := h.c, h.sessionID
+	if c == nil {
+		h.mu.Unlock()
+		h.wireMu.Unlock()
+		return fmt.Errorf("%s is restarting", h.a.cfg.Harness)
+	}
 	t := h.turn
 	if t != nil && !t.ending {
 		t.cancelling = true
@@ -1602,10 +1662,16 @@ func (h *handle) Interrupt(ctx context.Context) error {
 	}
 	h.mu.Unlock()
 	if t == nil {
+		h.wireMu.Unlock()
 		return adapter.ErrNotActive
 	}
-	h.clearApprovals(c, "cancel")
-	if err := c.Cancel(sid); err != nil {
+	cleared := h.cancelApprovals(c)
+	err := c.Cancel(sid)
+	h.wireMu.Unlock()
+	for _, aid := range cleared {
+		h.emit(model.KindApprovalResolved, model.ApprovalResolved{ApprovalID: aid, Decision: "cancel"})
+	}
+	if err != nil {
 		return err
 	}
 	grace := cancelGrace
@@ -1632,9 +1698,11 @@ func (h *handle) Stop(ctx context.Context) error {
 // shutdown stops the agent. stop (a user's Stop) also closes the session
 // and reports it stopped; a node shutdown leaves it to be reopened.
 func (h *handle) shutdown(stop bool) {
+	h.wireMu.Lock()
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
+		h.wireMu.Unlock()
 		return
 	}
 	h.closed = true
@@ -1643,11 +1711,18 @@ func (h *handle) shutdown(stop bool) {
 		h.turn.cancelling = true
 	}
 	h.mu.Unlock()
+	var cleared []string
 	if c != nil {
-		h.clearApprovals(c, "cancel")
+		cleared = h.cancelApprovals(c)
 		if active {
 			_ = c.Cancel(sid)
 		}
+	}
+	h.wireMu.Unlock()
+	for _, aid := range cleared {
+		h.emit(model.KindApprovalResolved, model.ApprovalResolved{ApprovalID: aid, Decision: "cancel"})
+	}
+	if c != nil {
 		if stop && c.Info.CanClose() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = c.CloseSession(ctx, sid)
@@ -1817,14 +1892,23 @@ func decisionsFor(options []acp.PermissionOption) ([]string, map[string]string) 
 
 // Resolve answers a pending permission request.
 func (h *handle) Resolve(ctx context.Context, approvalID, decision string) error {
+	if decision == DecisionCancel {
+		h.wireMu.Lock()
+	}
 	c, sid, err := h.client()
 	if err != nil {
+		if decision == DecisionCancel {
+			h.wireMu.Unlock()
+		}
 		return err
 	}
 	h.mu.Lock()
 	p, ok := h.approvals[approvalID]
 	if !ok {
 		h.mu.Unlock()
+		if decision == DecisionCancel {
+			h.wireMu.Unlock()
+		}
 		return adapter.ErrUnknown
 	}
 	optionID := p.byDecided[decision]
@@ -1845,8 +1929,12 @@ func (h *handle) Resolve(ctx context.Context, approvalID, decision string) error
 
 	if decision == DecisionCancel {
 		err = c.Permit(p.rpcID, acp.PermissionOutcome{Outcome: "cancelled"})
-		h.clearApprovals(c, "cancel")
+		cleared := h.cancelApprovals(c)
 		_ = c.Cancel(sid)
+		h.wireMu.Unlock()
+		for _, aid := range cleared {
+			h.emit(model.KindApprovalResolved, model.ApprovalResolved{ApprovalID: aid, Decision: "cancel"})
+		}
 	} else {
 		err = c.Permit(p.rpcID, acp.PermissionOutcome{Outcome: "selected", OptionID: optionID})
 	}
@@ -1870,8 +1958,10 @@ func (h *handle) Resolve(ctx context.Context, approvalID, decision string) error
 	return nil
 }
 
-// clearApprovals answers every pending permission request "cancelled".
-func (h *handle) clearApprovals(c *acp.Client, decision string) {
+// cancelApprovals drains every pending permission request and replies
+// "cancelled" to the agent, returning their ids so callers can emit
+// KindApprovalResolved after releasing any locks.
+func (h *handle) cancelApprovals(c *acp.Client) []string {
 	h.mu.Lock()
 	ps := h.approvals
 	h.approvals = map[string]*pendingPerm{}
@@ -1885,6 +1975,13 @@ func (h *handle) clearApprovals(c *acp.Client, decision string) {
 		if c != nil {
 			_ = c.Permit(ps[aid].rpcID, acp.PermissionOutcome{Outcome: "cancelled"})
 		}
+	}
+	return ids
+}
+
+// clearApprovals answers every pending permission request "cancelled".
+func (h *handle) clearApprovals(c *acp.Client, decision string) {
+	for _, aid := range h.cancelApprovals(c) {
 		h.emit(model.KindApprovalResolved, model.ApprovalResolved{ApprovalID: aid, Decision: decision})
 	}
 }
